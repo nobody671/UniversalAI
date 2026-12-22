@@ -1,4 +1,5 @@
 import http.client
+import os
 import secrets
 import subprocess
 import sys
@@ -13,6 +14,7 @@ class HealthTests(unittest.TestCase):
         cls.child = subprocess.Popen(
             [sys.executable, "-I", "-B", str(Path(__file__).parents[1] / "main.py")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            env=dict(os.environ, UNIVERSAL_TEST="1"),
         )
         cls.child.stdin.write(cls.token + "\n")
         cls.child.stdin.flush()
@@ -61,6 +63,23 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(self.call(), 200)
         self.assertEqual(self.call("/docs"), 404)
         self.assertEqual(self.call("/v1/health?x=1"), 400)
+
+    def test_chat_guard(self):
+        for token, body, expected in [
+            ("wrong", b"{}", 401),
+            (self.token, b'{"chat":"bad","url":"https://invalid.example"}', 422),
+            (self.token, b"x" * 65537, 400),
+        ]:
+            with self.subTest(expected=expected):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                try:
+                    conn.request("POST", "/v1/send", body, {
+                        "Origin": "app://universalai", "Authorization": "Bearer " + token,
+                        "Content-Type": "application/json",
+                    })
+                    self.assertEqual(conn.getresponse().status, expected)
+                finally:
+                    conn.close()
 
     def test_limit(self):
         self.assertIn(429, [self.call() for _ in range(31)])

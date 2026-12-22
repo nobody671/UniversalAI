@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles.css'
+import { Chat } from './Chat'
 
 declare global {
   interface Window { core: { check(): Promise<string> } }
@@ -16,30 +17,57 @@ const messages: Record<string, string> = {
 function App() {
   const [status, setStatus] = useState('starting')
   const [time, setTime] = useState('')
-  async function check() {
-    try { setStatus(await window.core.check()) }
-    catch { setStatus('error') }
-    setTime(new Date().toLocaleTimeString('ru-RU'))
-  }
+  const [feedback, setFeedback] = useState('')
+  const manual = useRef(() => {})
   useEffect(() => {
+    let timer: number
+    let disposed = false
+    let current = 'starting'
+    let checking = false
+    let pending: Promise<string> | undefined
+
+    // A click can share an in-flight probe. Only its manual caller publishes the result.
+    async function check(byHand = false) {
+      if (checking || disposed) return
+      checking = byHand
+      clearTimeout(timer)
+      if (byHand) setFeedback('checking')
+      const visible = byHand && new Promise(resolve => setTimeout(resolve, 450))
+      pending ??= window.core.check().catch(() => 'error')
+      const result = await pending
+      pending = undefined
+      if (!byHand && checking) return
+      if (visible) await visible
+      if (disposed) return
+
+      const stamp = new Date().toLocaleTimeString('ru-RU')
+      if (byHand) {
+        setFeedback(result === 'online' ? 'Проверка пройдена · ' + stamp : 'Проверка не пройдена · ' + stamp)
+      } else if (current !== result) {
+        setFeedback('')
+      }
+      current = result
+      setStatus(result)
+      setTime(stamp)
+      checking = false
+      timer = window.setTimeout(() => void check(), result === 'starting' ? 200 : 3000)
+    }
+    manual.current = () => void check(true)
     void check()
-    const timer = setInterval(check, status === 'starting' ? 200 : 3000)
-    return () => clearInterval(timer)
-  }, [status])
-  return <>
-    <header><b>UniversalAI</b><small>v0.1.0</small></header>
-    <section>
-      <svg width="86" height="72" viewBox="0 0 86 72" aria-hidden="true">
-        {[0, 1, 2].map(i => <ellipse key={i} cx="43" cy="36" rx="38" ry="14"
-          transform={'rotate(' + (i*60) + ' 43 36)'} fill="none" stroke="#61ddce" strokeWidth="2"/>)}
-        <circle cx="43" cy="36" r="5" fill="#61ddce"/>
-      </svg>
-      <p>Локальный режим</p>
+    return () => { disposed = true; clearTimeout(timer) }
+  }, [])
+  const busy = feedback === 'checking'
+  const health = <section className="health">
       <h1 role="status" data-state={status}>{messages[status]}</h1>
-      <button onClick={check}>Проверить соединение</button>
+      <button onClick={() => manual.current()} disabled={busy || status === 'starting'} aria-busy={busy}>
+        {busy ? 'Проверяем…' : 'Проверить соединение'}
+      </button>
+      <p className="feedback" aria-live="polite" data-ok={status === 'online'}>
+        {busy ? 'Проверяем связь с ядром…' : feedback}
+      </p>
+      <small>Проверено <time>{time || '—'}</time></small>
     </section>
-    <footer>Последняя проверка <time>{time || '—'}</time></footer>
-  </>
+  return <Chat online={status === 'online'} health={health}/>
 }
 
 createRoot(document.getElementById('root')!).render(<App/>)

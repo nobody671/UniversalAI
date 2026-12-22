@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { request } from 'node:http'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 
 export const origin = 'app://universalai'
 const cwd = join(__dirname, '../../../backend')
@@ -33,7 +34,11 @@ function probe(port: number, token: string): Promise<boolean> {
 export function start(python = join(cwd, '.venv/Scripts/python.exe'), deadline = 10000) {
   const token = randomBytes(32).toString('hex')
   const child = spawn(python, ['-I', '-B', 'main.py'], {
-    cwd, windowsHide: true, env: { SystemRoot: process.env.SystemRoot },
+    cwd, windowsHide: true, env: Object.fromEntries(
+      ['SystemRoot','LOCALAPPDATA','APPDATA','TEMP','TMP','USERPROFILE','OLLAMA_MODELS','UNIVERSAL_TEST',
+       'ProgramFiles','ProgramW6432','ProgramData','windir']
+        .filter(k => process.env[k] !== undefined)
+        .map(k => [k, process.env[k]])),
     stdio: ['pipe', 'pipe', 'ignore']
   })
   let state = 'starting'
@@ -74,7 +79,37 @@ export function start(python = join(cwd, '.venv/Scripts/python.exe'), deadline =
       return state
     }).finally(() => { pending = undefined })
   }
+  function call(action: string, value: unknown, notify: (data: unknown) => void) {
+    return new Promise<unknown>((resolve, reject) => {
+      const body = Buffer.from(JSON.stringify(value))
+      if (state !== 'online' || body.length > 65536) return reject(Error('Unavailable'))
+      const req = request({
+        host: '127.0.0.1', port, path: '/v1/' + action, agent: false, method: 'POST',
+        headers: { Origin: origin, Authorization: 'Bearer ' + token,
+          'Content-Type': 'application/json', 'Content-Length': body.length }
+      }, async res => {
+        try {
+          if (res.statusCode !== 200) throw Error('Rejected')
+          let result
+          for await (const line of createInterface({input: res})) {
+            const event = JSON.parse(line)
+            if (action === 'send') notify(event)
+            else result = event
+          }
+          if (!res.complete) throw Error('Disconnected')
+          resolve(result)
+        } catch {
+          res.destroy()
+          reject(Error('Request failed'))
+        }
+      })
+      req.setTimeout(action === 'send' ? 270000 : 15000, () => req.destroy())
+      req.on('error', () => reject(Error('Disconnected')))
+      req.end(body)
+    })
+  }
   return {
+    call,
     check, exited, launcher: child.pid, get pid() { return pid }, get port() { return port },
     async stop() {
       clearTimeout(timer)

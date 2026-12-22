@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { origin, start } from './backend'
 
 const page = origin + '/index.html'
-app.setPath('userData', join(__dirname, '../../../.tools/profile'))
+app.setPath('userData', join(process.env.LOCALAPPDATA!, 'UniversalAI', 'profile'))
+if (!app.requestSingleInstanceLock()) app.exit(0)
 app.commandLine.appendSwitch('disable-background-networking')
 app.commandLine.appendSwitch('disable-component-update')
 protocol.registerSchemesAsPrivileged([
@@ -29,7 +30,7 @@ export const ready = app.whenReady().then(async () => {
     } catch { return new Response(null, { status: 404 }) }
   })
   const window = new BrowserWindow({
-    width: 760, height: 565, minWidth: 480, minHeight: 430, autoHideMenuBar: true,
+    width: 1160, height: 760, minWidth: 820, minHeight: 580, autoHideMenuBar: true,
     backgroundColor: '#0e1726', webPreferences: {
       session: local, preload: join(__dirname, 'preload.js'), sandbox: true,
       contextIsolation: true, nodeIntegration: false, devTools: false
@@ -45,6 +46,15 @@ export const ready = app.whenReady().then(async () => {
   })
   app.on('window-all-closed', () => app.quit())
   const wc = window.webContents
+  const allowed = new Set(['state','models','history','save','rename','delete','send','cancel'])
+  ipcMain.handle('chat', (event, action, payload) => {
+    if (event.sender !== wc || event.senderFrame !== wc.mainFrame || event.senderFrame.url !== page ||
+        !allowed.has(action) || !payload || typeof payload !== 'object' || Array.isArray(payload))
+      throw Error('Forbidden')
+    return service.call(action, payload, data => {
+      if (!wc.isDestroyed() && wc.getURL() === page) wc.send('progress', payload.id, data)
+    }).then(value => ({ok:true, value}), () => ({ok:false}))
+  })
   wc.setWindowOpenHandler(() => ({ action: 'deny' }))
   wc.on('will-navigate', event => event.preventDefault())
   wc.on('render-process-gone', () => app.quit())

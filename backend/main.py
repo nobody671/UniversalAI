@@ -1,4 +1,6 @@
-"""One private health endpoint per desktop session."""
+"""Authenticated loopback session for the desktop."""
+from contextlib import asynccontextmanager
+from pathlib import Path
 import os
 import re
 import secrets
@@ -11,7 +13,13 @@ from typing import Literal
 
 import uvicorn
 from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from chat import Manager, mount
+from provider import Ollama
+from storage import Store
 
 HOST = "127.0.0.1"
 ORIGIN = "app://universalai"
@@ -22,7 +30,23 @@ class Health(BaseModel):
 
 
 def create_api(port: int, token: bytes) -> FastAPI:
-    api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    folder = Path(os.environ["LOCALAPPDATA"]) / "UniversalAI"
+    filename = "tests/smoke.db" if os.environ.get("UNIVERSAL_TEST") == "1" else "data/universalai.db"
+    store = Store(folder / filename)
+    provider = Ollama()
+
+    @asynccontextmanager
+    async def lifetime(app):
+        yield
+        await provider.reset()
+        store.db.close()
+
+    api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifetime)
+    mount(api, Manager(store, provider))
+
+    @api.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        return Response(status_code=422)
     arrivals: deque[float] = deque()
 
     @api.middleware("http")
@@ -42,7 +66,10 @@ def create_api(port: int, token: bytes) -> FastAPI:
             auth[0].encode("latin1"), b"Bearer " + token
         ):
             return Response(status_code=401)
-        if ("transfer-encoding" in headers or headers.get("content-length", "0") != "0"
+        size = headers.get("content-length", "0")
+        if ("transfer-encoding" in headers or not size.isdecimal() or len(size) > 5
+                or int(size) > 65536 or (request.method != "POST" and size != "0")
+                or (request.method == "POST" and headers.get("content-type") != "application/json")
                 or request.url.query or len(request.scope["raw_path"]) > 128):
             return Response(status_code=400)
         return await call_next(request)

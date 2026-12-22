@@ -1,4 +1,5 @@
 const test = require('node:test')
+process.env.UNIVERSAL_TEST = '1'
 const assert = require('node:assert/strict')
 const { start } = require('../dist/backend')
 const delay = require('node:timers/promises').setTimeout
