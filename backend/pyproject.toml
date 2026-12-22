@@ -1,0 +1,9 @@
+[project]
+name = "universal-ai"
+version = "0.1.0"
+requires-python = "==3.12.16"
+dependencies = [
+  "fastapi==0.168.4",
+  "pydantic==2.14.4",
+  "uvicorn==0.58.0",
+]

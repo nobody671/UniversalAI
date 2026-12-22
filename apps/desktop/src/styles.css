@@ -1,0 +1,13 @@
+body { margin: 0; color: #eef5ff; background: radial-gradient(ellipse at 50% 30%, #162d40, #0e1726 75%); font: 16px "Segoe UI", sans-serif }
+main { min-height: 100vh; display: grid; grid-template-rows: auto 1fr auto }
+header, footer { display: flex; justify-content: space-between; padding: 18px 26px; align-items: center }
+header { border-bottom: 1px solid #ffffff17; font-size: 19px }
+small, footer, p { color: #afc1d6; font-size: 14px }
+section { align-self: center; text-align: center; padding: 16px 30px }
+p { margin: 14px 0 4px }
+h1 { margin: 0 auto 26px; font-size: 26px; font-weight: 600; color: #ffc898 }
+[data-state=online], [data-state=starting] { color: #eef5ff }
+button { font: inherit; font-weight: 600; color: #072623; background: #69e3ce; border: 0; border-radius: 10px; padding: 12px 24px; cursor: pointer }
+button:hover { background: #94f4e3 }
+button:focus-visible { outline: 3px solid white; outline-offset: 4px }
+time { font-variant-numeric: tabular-nums }
