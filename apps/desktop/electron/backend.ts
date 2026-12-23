@@ -1,11 +1,28 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { request } from 'node:http'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { realpath, stat } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 
 export const origin = 'app://universalai'
 const cwd = join(__dirname, '../../../backend')
+
+export function modelStorage(env = process.env) {
+  const configured = env.OLLAMA_MODELS?.trim().replace(/^"(.*)"$/, '$1')
+  return {
+    path: configured ? resolve(cwd, configured) : join(env.USERPROFILE!, '.ollama', 'models'),
+    configured: Boolean(configured)
+  }
+}
+
+export async function storageDirectory(path: string) {
+  if (!/^[a-z]:\\/i.test(path)) throw Error('Local directory required')
+  const directory = await realpath(path)
+  if (!/^[a-z]:\\/i.test(directory) || !(await stat(directory)).isDirectory())
+    throw Error('Invalid directory')
+  return directory
+}
 
 function probe(port: number, token: string): Promise<boolean> {
   return new Promise(resolve => {
@@ -33,12 +50,13 @@ function probe(port: number, token: string): Promise<boolean> {
 
 export function start(python = join(cwd, '.venv/Scripts/python.exe'), deadline = 10000) {
   const token = randomBytes(32).toString('hex')
+  const storage = modelStorage()
   const child = spawn(python, ['-I', '-B', 'main.py'], {
-    cwd, windowsHide: true, env: Object.fromEntries(
-      ['SystemRoot','LOCALAPPDATA','APPDATA','TEMP','TMP','USERPROFILE','OLLAMA_MODELS','UNIVERSAL_TEST',
+    cwd, windowsHide: true, env: { ...Object.fromEntries(
+      ['SystemRoot','LOCALAPPDATA','APPDATA','TEMP','TMP','USERPROFILE','UNIVERSAL_TEST',
        'ProgramFiles','ProgramW6432','ProgramData','windir']
         .filter(k => process.env[k] !== undefined)
-        .map(k => [k, process.env[k]])),
+        .map(k => [k, process.env[k]])), OLLAMA_MODELS: storage.path },
     stdio: ['pipe', 'pipe', 'ignore']
   })
   let state = 'starting'
@@ -103,13 +121,13 @@ export function start(python = join(cwd, '.venv/Scripts/python.exe'), deadline =
           reject(Error('Request failed'))
         }
       })
-      req.setTimeout(action === 'send' ? 270000 : 15000, () => req.destroy())
+      req.setTimeout(['send','register','refresh'].includes(action) ? 270000 : 15000, () => req.destroy())
       req.on('error', () => reject(Error('Disconnected')))
       req.end(body)
     })
   }
   return {
-    call,
+    call, storage,
     check, exited, launcher: child.pid, get pid() { return pid }, get port() { return port },
     async stop() {
       clearTimeout(timer)

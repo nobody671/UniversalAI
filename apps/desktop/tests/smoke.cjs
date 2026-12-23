@@ -15,10 +15,11 @@ async function cycle(mode) {
   const child = spawn(electron, [path.join(__dirname, 'window.cjs'), mode], {
     stdio: ['ignore', 'pipe', 'inherit']
   })
-  const watchdog = setTimeout(() => child.kill(), mode === 'live' ? 250000 : 30000)
+  const watchdog = setTimeout(() => child.kill(), ['live','direct','dual'].includes(mode) ? 250000 : 30000)
   const ended = once(child, 'exit')
   let info
   for await (const line of require('node:readline').createInterface({input: child.stdout})) {
+    if (line.startsWith('ESTIMATE ')) console.log(line)
     if (!line.startsWith('READY ')) continue
     info = JSON.parse(line.slice(6))
     console.log(mode, Date.now()-t, 'ms', info)
@@ -54,6 +55,6 @@ async function cycle(mode) {
 
 async function main() {
   const modes = process.argv.slice(2)
-  for (const mode of modes.length ? modes : [...Array(10).fill('normal'), 'measure', 'backend', 'renderer', 'crash', 'offline', 'manual', 'overlap']) await cycle(mode)
+  for (const mode of modes.length ? modes : [...Array(10).fill('normal'), 'measure', 'backend', 'renderer', 'crash', 'offline', 'manual', 'overlap','library','resources']) await cycle(mode)
 }
 main().catch(e => { console.error(e); process.exitCode = 1 })

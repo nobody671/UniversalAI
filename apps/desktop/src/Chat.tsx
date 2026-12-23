@@ -1,21 +1,31 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Resources } from './Resources'
+import { Library } from './Library'
 
 type Prefs = {
+  placement:'cpu'|'gpu'
   model:string; context:number; user:string; name:string; language:string
   tone:string; address:string; detail:string; humor:boolean; instruction:string
 }
-type Metrics = { first?:number; speed?:number; tokens?:number; limit?:boolean; skipped?:number }
-type Turn = { id:string; question:string; answer:string; model:string; status:string; metrics:Metrics }
+type Metrics = { placement?:string; reused?:boolean; first?:number; speed?:number; tokens?:number; limit?:boolean; skipped?:number; load?:number; gpuLayers?:number }
+type Turn = { reason?:string; id:string; question:string; answer:string; model:string; status:string; metrics:Metrics }
 type State = { chats:{id:string; title:string}[]; preferences:Prefs }
-type Catalog = {
+export type Catalog = {
+  engines?:Record<string,string>
   available:boolean
-  models:{name:string; size:number; loaded:boolean; quant:string; digest:string; verified?:string}[]
+  models:{name:string; label?:string; path?:string; external?:boolean; blocked?:string; size:number; loaded:boolean; quant:string; digest:string|null; verified?:string; engine:string
+    format:string; family:string; parameters:string; vram:number|null; modified?:string; version?:string}[]
   resources:{ram:number; total:number; gpu:number|null; gpuTotal:number; load:number}
 }
-type Progress = {status:string; metrics?:Metrics; delta?:string; error?:string}
+type StorageInfo = {path:string; configured:boolean}
+type Details = {context:number|null; capabilities:string[]; version:string}
+type Progress = {reason?:string;status:string; metrics?:Metrics; delta?:string; error?:string}
 declare global {
   interface Window {
     chat: {
+      pick(kind:'files'|'folder'):Promise<import('./Library').Snapshot|null>
+      storage(action:'info'):Promise<StorageInfo>
+      storage(action:'open'|'copy'):Promise<boolean>
       call<T>(action:string, data?:object):Promise<T>
       subscribe(fn:(id:string, data:Progress)=>void):()=>void
     }
@@ -30,25 +40,87 @@ const labels:Record<string,string> = {
 const gib = (n:number) => (n / 2**30).toFixed(1)
 const uuid = () => crypto.randomUUID().toString()
 
-export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
+function Diagnostics({model, context, health}:{model?:Catalog['models'][number]; context?:number; health:ReactNode}) {
+  const [storage,setStorage] = useState<StorageInfo>()
+  const [notice,setNotice] = useState('')
+  const [details,setDetails] = useState<Details|null>()
+  useEffect(()=>{
+    window.chat.storage('info').then(setStorage).catch(()=>setNotice('Путь недоступен'))
+  },[])
+  useEffect(()=>{
+    let active = true
+    setDetails(undefined)
+    if (model) call<Details>('details',{name:model.name}).then(data=>{
+      if (active) setDetails(data)
+    }).catch(()=>{ if (active) setDetails(null) })
+    return ()=>{ active = false }
+  },[model?.name,model?.digest])
+  async function act(action:'open'|'copy') {
+    const success = await window.chat.storage(action).catch(()=>false)
+    setNotice(action==='copy' ? (success?'Путь скопирован':'Не удалось скопировать путь')
+      : (success?'Папка открыта':'Папка недоступна. Проверьте путь и права доступа.'))
+  }
+  return <div className="diagnostics">
+    {health}
+    <h3>Хранилище Ollama</h3>
+    <code>{storage?.path || '—'}</code>
+    <small>{storage?.configured?'Из OLLAMA_MODELS':'Стандартный каталог профиля Windows'}</small>
+    <button disabled={!storage} onClick={()=>act('copy')}>Копировать путь</button>
+    <button disabled={!storage} onClick={()=>act('open')}>Открыть в проводнике</button>
+    <small role="status">{notice}</small>
+    <h3>Выбранная модель</h3>
+    {!model ? <p>Нет доступной выбранной модели</p> : <>
+      <strong>{model.label || model.name}</strong>
+      <dl>
+        <dt>Семейство · параметры</dt><dd>{model.family || '—'} · {model.parameters || '—'}</dd>
+        <dt>Формат · квантизация</dt><dd>{model.format?.toUpperCase()} · {model.quant || '—'}</dd>
+        <dt>Размер на диске</dt><dd>{model.size.toLocaleString('ru-RU')} байт</dd>
+        <dt>Видеопамять модели</dt><dd>{!model.loaded?'Не загружена':model.vram==null?'Нет данных':gib(model.vram)+' ГиБ'}</dd>
+        <dt>Контекст · максимум</dt><dd>{context} · {details?.context ?? '—'} токенов</dd>
+        <dt>Возможности</dt><dd>{details?.capabilities.join(', ') || '—'}</dd>
+        <dt>Испытания сборки</dt><dd>{model.verified?'Есть в каталоге · '+model.verified:'Нет данных для версии движка'}</dd>
+        <dt>Версия {model.engine}</dt><dd>{details?.version || '—'}</dd>
+        <dt>Обновлена</dt><dd>{model.modified?new Date(model.modified).toLocaleString('ru-RU'):'—'}</dd>
+        <dt>{model.external?'Исходный GGUF':'SHA-256'}</dt><dd className="digest">{model.path || model.digest}</dd>
+      </dl>
+      {details===null && <p>Расширенные сведения недоступны</p>}
+    </>}
+  </div>
+}
+
+export function Chat({ online, health, core }:{online:boolean; health:ReactNode; core:ReactNode}) {
   const [chats, setChats] = useState<State['chats']>([])
   const [prefs, setPrefs] = useState<Prefs>()
   const [catalog, setCatalog] = useState<Catalog>()
   const [selected, setSelected] = useState(uuid)
-  const [history, setHistory] = useState<Turn[]>([])
+  const [rows, setHistory] = useState<Turn[]>([])
+  type Job = {chat:string; turn:Turn; stopping:boolean}
+  const jobs = useRef(new Map<string,Job>())
+  const focused = useRef(selected)
+  const [,redraw] = useState(0)
+  const refreshJobs = ()=>redraw(n=>n+1)
+  const running = [...jobs.current.values()]
+  const job = running.find(j=>j.chat===selected)
+  const busy = !!job
+  const stopping = job?.stopping
+  const history = job ? [...rows.filter(r=>r.id!==job.turn.id),job.turn] : rows
+  const drafts = useRef(new Map<string,string>())
+  const errors = useRef(new Map<string,string>())
   const [text, setText] = useState('')
   const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [stopping, setStopping] = useState(false)
   const [panel,setPanel] = useState('')
   const [title,setTitle] = useState('')
   const [copied,setCopied] = useState('')
-  const job = useRef('')
   const dialog = useRef<HTMLDialogElement>(null)
   const feed = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const current = chats.find(c=>c.id === selected)
-  const model = catalog?.models.find(m=>m.name === prefs?.model)
+  const model = online ? catalog?.models.find(m=>m.name === prefs?.model) : undefined
+  const engineName=model?.engine || 'Ollama'
+  const engine = !online?'Нет связи с ядром':!catalog?'Проверка…':catalog.engines?.[engineName] || 'Недоступен'
+  const residency = !online || !catalog?.available?'Нет данных':!model?'Не выбрана':
+    stopping?'Остановка…':busy?(history.at(-1)?.status==='streaming'?'Генерация':'Подготовка…'):
+    model.loaded?'В памяти':'На диске'
   const stats = catalog?.resources
 
   useEffect(() => {
@@ -60,7 +132,8 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
         const data = await call<Catalog>('models')
         if (disposed) return
         setCatalog(data)
-        setPrefs(p => p && !p.model && data.models.length ? {...p,model:data.models[0].name} : p)
+        const first=data.models.find(m=>!m.external)
+        setPrefs(p => p && !p.model && first ? {...p,model:first.name} : p)
       } catch { if (!disposed) setCatalog(undefined) }
       if (!disposed) timer = window.setTimeout(refresh, 3000)
     }
@@ -77,7 +150,8 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
   useEffect(() => {
     let disposed = false
     setHistory([])
-    setError('')
+    focused.current=selected
+    setError(errors.current.get(selected) || '')
     if (online) call<Turn[]>('history',{chat:selected}).then(rows=>{
       if (!disposed) setHistory(rows)
     }).catch(()=>setError('Не удалось открыть диалог'))
@@ -85,10 +159,15 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
   },[selected,online])
 
   useEffect(()=>window.chat.subscribe((id,e)=>{
-    if (job.current !== id) return
-    if (e.error) setError(e.error)
-    setHistory(rows=>rows.map(r=>r.id !== id ? r : {...r,status:e.status,
-      answer:r.answer+(e.delta || ''),metrics:e.metrics || r.metrics}))
+    const active=jobs.current.get(id)
+    if (!active) return
+    if (e.error) {
+      errors.current.set(active.chat,e.error)
+      if (focused.current===active.chat) setError(e.error)
+    }
+    const turn=active.turn
+    active.turn={...turn,status:e.status,reason:e.reason,answer:turn.answer+(e.delta || ''),metrics:e.metrics || turn.metrics}
+    if (focused.current===active.chat) refreshJobs()
   }),[])
   useEffect(()=>{
     if (feed.current) feed.current.scrollTop = feed.current.scrollHeight
@@ -96,42 +175,56 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
 
   async function send() {
     const question = text.trim()
-    if (!question || !prefs || !model || job.current || !online) return
+    if (!question || !prefs || !model || model.blocked || !online ||
+        [...jobs.current.values()].some(j=>j.chat===selected)) return
     const id = uuid()
-    job.current = id
-    setBusy(true)
+    const turn:Turn={id,question,answer:'',model:model.label || prefs.model,status:'loading',metrics:{}}
+    jobs.current.set(id,{chat:selected,turn,stopping:false})
+    refreshJobs()
+    errors.current.delete(selected)
+    drafts.current.delete(selected)
     setError('')
     setText('')
-    setHistory(rows=>[...rows,{id,question,answer:'',model:prefs.model,status:'loading',metrics:{}}])
     try {
       await call('send',{chat:selected,id,text:question,preferences:prefs})
-      const rows = await call<Turn[]>('history',{chat:selected})
-      if (!rows.some(r=>r.id===id)) setText(question)
-      setHistory(rows)
-      setChats((await call<State>('state')).chats)
+      const [saved,state]=await Promise.all([call<Turn[]>('history',{chat:selected}),call<State>('state')])
+      if (!saved.some(r=>r.id===id)) {
+        drafts.current.set(selected,question)
+        if(focused.current===selected) setText(question)
+      }
+      if(focused.current===selected) setHistory(saved)
+      setChats(state.chats)
     } catch {
-      setError('Не удалось завершить запрос. Проверьте соединение и историю.')
-      setHistory(rows=>rows.map(r=>r.id===id ? {...r,status:'error'} : r))
-      setText(question)
+      const message='Не удалось завершить запрос. Проверьте соединение и историю.'
+      errors.current.set(selected,message)
+      drafts.current.set(selected,question)
+      if(focused.current===selected){setError(message);setText(question)}
     } finally {
-      job.current = ''
-      setBusy(false)
-      setStopping(false)
-      requestAnimationFrame(()=>input.current?.focus())
+      jobs.current.delete(id)
+      refreshJobs()
+      if(focused.current===selected) requestAnimationFrame(()=>input.current?.focus())
     }
   }
   async function cancel() {
-    if (!job.current) return
-    setStopping(true)
+    const currentJob=[...jobs.current.values()].find(j=>j.chat===focused.current)
+    if (!currentJob || currentJob.stopping) return
+    currentJob.stopping=true
+    refreshJobs()
     try {
-      const result = await call<{found:boolean}>('cancel',{id:job.current})
-      if (!result.found) setStopping(false)
-    } catch { setStopping(false); setError('Не удалось подтвердить остановку') }
+      const result = await call<{found:boolean}>('cancel',{id:currentJob.turn.id})
+      if (!result.found) currentJob.stopping=false
+    } catch {
+      currentJob.stopping=false
+      if(currentJob.chat===focused.current) setError('Не удалось подтвердить остановку')
+    }
+    refreshJobs()
   }
   function open(chat=uuid()) {
-    if (job.current) return
+    if(chat===focused.current) return
+    focused.current=chat
     setSelected(chat)
-    setText('')
+    setHistory([])
+    setText(drafts.current.get(chat) || '')
     input.current?.focus()
   }
   useEffect(()=>{
@@ -154,7 +247,11 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
       const state = await call<State>('state')
       setChats(state.chats)
       if (action==='save') setPrefs(state.preferences)
-      if (action==='delete') open()
+      if (action==='delete') {
+        drafts.current.delete(selected)
+        errors.current.delete(selected)
+        open()
+      }
       dialog.current?.close()
     } catch { dialog.current?.close(); setError('Не удалось сохранить. Проверьте значения полей.') }
   }
@@ -162,20 +259,27 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
   return <>
     <aside>
       <div className="brand"><span>✳</span> UniversalAI</div>
-      {health}
-      <button className="new" disabled={busy} onClick={()=>open()}>＋ Новый чат</button>
+      <section className="indicators">
+        <div>Python{core}</div>
+        <div>{engineName}<span data-ready={engine==='Доступен'}>{engine}</span></div>
+        <div>Модель<span data-ready={!!model}>{residency}</span></div>
+        <button className="diagnose" onClick={()=>show('Диагностика')}>Диагностика</button>
+      </section>
+      <button className="new" onClick={()=>open()}>＋ Новый чат</button>
       <small className="caption">ДИАЛОГИ</small>
-      <nav>{chats.map(c=><button key={c.id} title={c.title} disabled={busy}
-        className={selected===c.id?'active':''} onClick={()=>open(c.id)}>{c.title}</button>)}</nav>
+      <nav>{[...running.filter(j=>!chats.some(c=>c.id===j.chat)).map(j=>({id:j.chat,title:j.turn.question.slice(0,42)})),...chats].map(c=><button key={c.id} title={c.title}
+        className={selected===c.id?'active':''} onClick={()=>open(c.id)}>{running.some(j=>j.chat===c.id)?"◉ ":""}{c.title}</button>)}</nav>
+      <button className="models" disabled={busy || !online || !prefs} onClick={()=>show('Модели')}>◫ Модели</button>
+      <button className="resource-button" disabled={!online} onClick={()=>show('Ресурсы')}>◔ Ресурсы{running.length?' · '+running.length:''}</button>
       <button className="settings" disabled={busy || !prefs} onClick={()=>show('Настройки')}>⚙ Настройки</button>
     </aside>
     <article>
       <header>
         <select aria-label="Локальная модель" disabled={busy || !catalog?.models.length} value={model?.name || ''}
-          title={model && (model.verified?'Чат проверен · '+model.verified:'Модель не проверена')+' · '+model.digest}
+          title={model && (model.path || (model.verified?'Испытанная сборка · '+model.verified:'Модель не проверена')+' · '+model.digest)}
           onChange={e=>void change('save',{...prefs,model:e.target.value})}>
           {!model && <option value="">{catalog?.models.length?'Выберите модель':'Нет локальной модели'}</option>}
-          {catalog?.models.map(m=><option key={m.name}>{m.name}</option>)}
+          {catalog?.models.map(m=><option disabled={!!m.blocked} value={m.name} key={m.name}>{m.label ? m.label+' · '+m.path : m.name}</option>)}
         </select>
         <small>{prefs?.context} токенов</small>
         <span className="badge">● Локально</span>
@@ -187,11 +291,11 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
         {!history.length && <div className="welcome"><span>✳</span>
           <h2>С чего начнём{prefs?.user?', '+prefs.user:''}?</h2>
           <p>{!online?'Ожидание ядра…':!catalog?'Проверяем локальные модели…':
-            !catalog.available?'Движок недоступен. Проверьте установку Ollama.':
+            !catalog.available?'Нет доступных движков. Проверьте установку.':
             !model?'Выберите установленную локальную модель.':
             'Диалог останется на этом компьютере.'}</p>
           {model && <small>{model.quant} · {(model.size/1e9).toFixed(2)} ГБ · {model.verified?
-            'Чат проверен · '+model.verified:'Модель не проверена'}</small>}
+            'Испытанная сборка · '+model.verified:'Модель не проверена'}</small>}
         </div>}
         {history.map(r=><div className="turn" key={r.id}>
           <div className="question">{r.question}</div>
@@ -199,7 +303,11 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
           <div className="answer">{r.answer}</div>
           <div className="meta">
             {labels[r.status] && <span>{labels[r.status]}</span>}
+            {r.reason && <span>{r.reason}</span>}
+            {r.metrics.placement==='cpu' && r.metrics.load==null && <span>Запрошен CPU</span>}
+            {r.metrics.reused && <span>Повторный запрос без загрузки</span>}
             {r.metrics.first != null && <span>Первый фрагмент {r.metrics.first} с</span>}
+            {r.metrics.load != null && <span>Подготовка {r.metrics.load} с · {r.metrics.gpuLayers?'GPU · слоёв '+r.metrics.gpuLayers:'CPU'}</span>}
             {r.metrics.speed != null && <span>{r.metrics.speed} ток/с · {r.metrics.tokens} ток.</span>}
             {!!r.metrics.skipped && <span>Пропущено пар: {r.metrics.skipped}</span>}
             {r.metrics.limit && <span>Лимит ответа</span>}
@@ -209,21 +317,26 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
         </div>)}
       </div>
       {error && <div role="alert">{error}</div>}
+      {model?.blocked && <div role="alert">{model.blocked}</div>}
+      {catalog && prefs?.model && !model && <div role="alert">Выбранная модель недоступна. Проверьте источник или выберите другую модель.</div>}
       <div className="composer">
         <textarea aria-label="Сообщение" ref={input} value={text} placeholder="Напишите сообщение…" rows={2}
-          onChange={e=>setText(e.target.value)} maxLength={16000}
+          onChange={e=>{setText(e.target.value);drafts.current.set(selected,e.target.value)}} maxLength={16000}
           onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();void send()}}}/>
         {busy?<button className="stop" disabled={stopping} onClick={cancel}>{stopping?'Остановка…':'■ Стоп'}</button>:
-          <button className="send" disabled={!online || !model || !text.trim()} onClick={send}>Отправить ↑</button>}
+          <button className="send" disabled={!online || !model || !!model.blocked || !text.trim()} onClick={send}>Отправить ↑</button>}
       </div>
       <footer>
-        <span>{!catalog?'Проверка…':!catalog.available?'Движок недоступен':model?.loaded?'Модель в памяти':'Ожидание'}</span>
-        {stats && <>Свободно RAM {gib(stats.ram)} / {gib(stats.total)} ГиБ · VRAM {stats.gpu==null?'—':
+        {online && stats && <>Свободно RAM {gib(stats.ram)} / {gib(stats.total)} ГиБ · VRAM {stats.gpu==null?'—':
           gib(stats.gpu)+' / '+gib(stats.gpuTotal)+' ГиБ · GPU '+stats.load+'%'}</>}
       </footer>
     </article>
     <dialog ref={dialog} onClose={()=>setPanel('')}>
       <h2>{panel}</h2>
+      {panel==='Модели' && prefs && <Library catalog={catalog} context={prefs.context} selected={model?.name}
+        choose={name=>void change('save',{...prefs,model:name})}/>}
+      {panel==='Ресурсы' && <Resources/>}
+      {panel==='Диагностика' && <Diagnostics model={model} context={prefs?.context} health={health}/>}
       {panel==='Настройки' && prefs && <form onSubmit={e=>{
         e.preventDefault()
         const values = Object.fromEntries(new FormData(e.currentTarget))
@@ -233,6 +346,9 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
           {([['name','Имя ассистента'],['user','Ваше имя'],['language','Язык']] as const).map(([k,label])=>
             <label key={k}>{label}<input name={k} defaultValue={prefs[k]} maxLength={k==='language'?32:48}/></label>)}
           <label>Контекст в токенах<input type="number" name="context" min="1024" max="16384" step="512" required defaultValue={prefs.context}/></label>
+          <label>Размещение GGUF<select name="placement" defaultValue={prefs.placement}>
+            <option value="gpu">Видеокарта (GPU)</option><option value="cpu">Процессор (CPU)</option>
+          </select></label>
           {([['tone','Стиль',['Дружелюбный','Нейтральный','Деловой']],['address','Обращение',['ты','вы']],
             ['detail','Подробность',['Кратко','Сбалансированно','Подробно']]] as const).map(([key,label,options])=>
               <label key={key}>{label}<select name={key} defaultValue={prefs[key]}>{options.map(o=><option key={o}>{o}</option>)}</select></label>)}
@@ -245,7 +361,7 @@ export function Chat({ online, health }:{online:boolean; health:ReactNode}) {
         <button disabled={!title.trim()} onClick={()=>change('rename',{chat:selected,title})}>Сохранить</button></>}
       {panel==='Удалить диалог' && <><p>Удалить «{current?.title}» и все его сообщения?</p>
         <button className="stop" onClick={()=>change('delete',{chat:selected})}>Удалить навсегда</button></>}
-      <button onClick={()=>dialog.current?.close()}>Отмена</button>
+      <button onClick={()=>dialog.current?.close()}>{['Диагностика','Модели','Ресурсы'].includes(panel)?'Закрыть':'Отмена'}</button>
     </dialog>
   </>
 }

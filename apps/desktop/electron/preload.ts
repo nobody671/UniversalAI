@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld('core', {
 })
 
 contextBridge.exposeInMainWorld('chat', {
+  pick: (kind: 'files'|'folder') => ipcRenderer.invoke('pick-models', kind),
+  storage: (action: 'info' | 'copy' | 'open') => ipcRenderer.invoke('storage', action),
   call: async (action: string, data = {}) => {
     const result = await ipcRenderer.invoke('chat', action, data)
     if (!result.ok) throw Error('Запрос отклонён или соединение прервано')

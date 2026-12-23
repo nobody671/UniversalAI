@@ -2,6 +2,10 @@
 const { app, session } = require('electron')
 process.env.UNIVERSAL_TEST = '1'
 const mode = process.argv.at(-1)
+if (['dual','direct'].includes(mode)) process.env.UNIVERSAL_TEST = 'direct'
+if (!['live','restore','diagnostics','dual'].includes(mode)) {
+  process.env.OLLAMA_MODELS = require('node:path').join(process.env.LOCALAPPDATA,'UniversalAI/tests/empty-models')
+}
 if (mode === 'offline' || mode === 'live') {
   app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND')
   app.whenReady().then(() => session.fromPartition('local').enableNetworkEmulation({ offline: true }))
@@ -38,7 +42,7 @@ async function run() {
   assert.equal(await js("typeof require + typeof process + Object.keys(window.core).join()"), 'undefinedundefinedcheck')
   assert.equal(await js("document.documentElement.lang"), 'ru')
   assert.ok(window.isVisible())
-  if (mode === 'live' || mode === 'restore') {
+  if (['dual','resources','direct'].includes(mode) || mode === 'library' || mode === 'live' || mode === 'restore') {
     const wait = async (condition, seconds = 15) => {
       for (let n=0; n<seconds*10; n++) {
         if (await js(condition)) return
@@ -46,7 +50,134 @@ async function run() {
       }
       throw Error(condition + ' ' + await js('document.body.innerText'))
     }
-    await wait("document.querySelector('header select').value === 'qwen3:4b-instruct-2507-q4_K_M'")
+    if (mode === 'resources') {
+      await js("document.querySelector('.resource-button').click()")
+      await wait("!!document.querySelector('.resources select')")
+      for (const mode of ['manual','auto']) {
+        await js(`(() => {const el=document.querySelector('[name=mode]');el.value='${mode}';el.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+        await wait("!!document.querySelector('[name=residents]') === "+(mode==='manual'))
+        await js("document.querySelector('.resources .send').click()")
+        await wait("document.querySelector('.resources [role=status]').innerText.includes('Сохранено')")
+        await wait("window.chat.call('resources').then(r=>r.policy.mode === '"+mode+"')")
+      }
+      assert.equal(await js("window.chat.call('policy',{mode:'manual',parallel:-1}).then(()=>true,()=>false)"),false)
+    } else if (['dual','direct'].includes(mode)) {
+      const { mock } = require('node:test')
+      const path = require('node:path')
+      const file = path.join(process.env.LOCALAPPDATA,'UniversalAI/tests/models/qwen2.5-0.5b-instruct-q4_k_m.gguf')
+      mock.method(require('electron').dialog,'showOpenDialog',async()=>({canceled:false,filePaths:[file]}))
+      await wait("document.querySelector('.models')?.disabled === false")
+      await js("document.querySelector('.models').click()")
+      await wait("document.querySelector('.library > button')?.disabled === false")
+      await js("document.querySelector('.library > button').click()")
+      await wait("document.querySelector('.direct button') && !document.querySelector('.library > button').disabled")
+      mock.restoreAll()
+      if (await js("document.querySelector('.direct button').disabled")) await js("document.querySelector('dialog').close()")
+      else await js("document.querySelector('.direct button').click()")
+      await wait("!document.querySelector('dialog').open && document.querySelector('header select').value.startsWith('@llamacpp:')")
+      await js("document.querySelector('.new').click()")
+      await wait("!document.querySelector('.answer')")
+      await js(`(() => {
+        const field = document.querySelector('.composer textarea')
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'What is two plus two?')
+        field.dispatchEvent(new Event('input',{bubbles:true}))
+      })()`)
+      await wait("document.querySelector('.composer .send')?.disabled === false")
+      await js("document.querySelector('.composer .send').click()")
+      await wait("document.querySelector('.meta')?.innerText.includes('GPU')", 60)
+      assert.ok(await js("document.querySelector('.answer').innerText.length > 0"))
+      assert.ok(await js("document.querySelector('.byline').innerText.includes('llama.cpp')"))
+      if (mode === 'dual') {
+        const send = async text => {
+          await js(`(() => {
+            const field=document.querySelector('.composer textarea')
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,${JSON.stringify(text)})
+            field.dispatchEvent(new Event('input',{bubbles:true}))
+          })()`)
+          await wait("document.querySelector('.composer .send')?.disabled===false")
+          await js("document.querySelector('.composer .send').click()")
+          await wait("!!document.querySelector('.composer .stop')")
+        }
+        await js("document.querySelector('.new').click()")
+        await js("const pick=document.querySelector('header select');pick.value='qwen3:4b-instruct-2507-q4_K_M';pick.dispatchEvent(new Event('change',{bubbles:true}))")
+        await wait("document.querySelector('header select').value.startsWith('qwen3')")
+        await send("Write a 1500 word essay on the oceans of Earth.")
+        await wait("document.querySelector('.answer')?.textContent.length>10",60)
+        await js("document.querySelector('.new').click()")
+        await wait("!document.querySelector('.answer')")
+        await js("pick.value=[...pick.options].find(o=>o.value.startsWith('@llamacpp:')).value;pick.dispatchEvent(new Event('change',{bubbles:true}))")
+        await wait("document.querySelector('header select').value.startsWith('@llamacpp:')")
+        await send("Reply with only BLUE83742.")
+        await wait("document.querySelector('.answer')?.textContent.toUpperCase().includes('BLUE83742')",40)
+        await wait("!!document.querySelector('.composer .send')")
+        await js("[...document.querySelectorAll('nav button')].find(b=>b.innerText.includes('◉')).click()")
+        await wait("document.querySelector('.question')?.innerText.includes('oceans')")
+        await js("document.querySelector('.composer .stop').click()")
+        await wait("document.querySelector('.meta')?.innerText.includes('Остановлено')")
+        assert.equal(await js("document.querySelector('.answer').innerText.toUpperCase().includes('BLUE83742')"),false)
+        await js("document.querySelector('.resource-button').click()")
+        await wait("document.querySelector('.allocation button')?.innerText === 'Выгрузить'")
+        await js("document.querySelector('.allocation button').click()")
+        await wait("document.querySelector('.resources h3')?.innerText.includes('В памяти 0')")
+      }
+    } else {
+    if (mode !== 'library') await wait("document.querySelector('header select').value === 'qwen3:4b-instruct-2507-q4_K_M'")
+    if (mode !== 'restore') {
+      await js("document.querySelector('.models').click()")
+      await wait("!!document.querySelector('.library input')")
+      if (mode === 'library') {
+        const {mock} = require('node:test')
+        const fs = require('node:fs')
+        const path = require('node:path')
+        const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'library-fixture-'))
+        const file = path.join(root,'example.gguf')
+        // Synthetic header only, never passed to an inference runtime.
+        const bytes = Buffer.alloc(132)
+        bytes.write('GGUF')
+        bytes.writeUInt32LE(3,4)
+        bytes.writeUInt32LE(1,8)
+        bytes.writeUInt32LE(1,16)
+        bytes.writeUInt32LE(20,24)
+        bytes.write('general.architecture',32)
+        bytes.writeUInt32LE(8,52)
+        bytes.writeUInt32LE(7,56)
+        bytes.write('fixture',64)
+        bytes.writeUInt32LE(1,71)
+        bytes.write('x',79)
+        bytes.writeUInt32LE(1,80)
+        bytes.writeUInt32LE(1,84)
+        fs.writeFileSync(file,bytes)
+        mock.method(require('electron').dialog,'showOpenDialog',async()=>({canceled:false,filePaths:[root]}))
+        try {
+          assert.equal(await js("window.chat.call('register',{paths:[]}).then(()=>true,()=>false)"),false)
+          await wait("document.querySelectorAll('.library > button')[1]?.disabled === false")
+          await js("document.querySelectorAll('.library > button')[1].click()")
+          await wait("document.querySelector('.file')?.innerText.includes('fixture')")
+          await wait("document.querySelector('.file .compat')?.dataset.result === 'unknown'")
+          await js("document.querySelector('.file summary').click()")
+          await wait("document.querySelector('.file .compat').innerText.includes('KV-кэш')")
+          await js("window.confirm=()=>true; document.querySelector('.source button:last-child').click()")
+          await wait("!document.querySelector('.file')")
+          assert.deepEqual(fs.readFileSync(file),bytes)
+        } finally {
+          mock.restoreAll()
+          fs.unlinkSync(file)
+          fs.rmdirSync(root)
+        }
+      } else {
+        await wait("document.querySelector('.compat')?.dataset.result === 'tested'")
+        await js("document.querySelector('.compat summary').click()")
+        const estimate = await js("document.querySelector('.compat').innerText")
+        assert.ok(estimate.includes('KV-кэш') && estimate.includes('4096'))
+        console.log('ESTIMATE', estimate.replaceAll('\n',' | '))
+        await js("document.querySelectorAll('.tabs button')[1].click()")
+        await wait("document.querySelector('.library .card')?.innerText.includes('Apache')")
+        await js("document.querySelector('.tabs button').click()")
+        await wait("document.querySelector('.library .card')?.innerText.includes('qwen3:4b')")
+      }
+      await js("document.querySelector('dialog').close()")
+      await wait("!document.querySelector('.library')")
+    }
     if (mode === 'live') {
       assert.equal(await js('navigator.onLine'), false)
       await js("document.querySelector('.new').click()")
@@ -79,25 +210,49 @@ async function run() {
       await wait("document.querySelectorAll('.answer')[1]?.textContent.length > 10", 90)
       await js("document.querySelector('.composer .stop').click()")
       await wait("document.body.innerText.includes('Остановлено')")
-    } else {
+    } else if (mode === 'restore') {
       await wait("document.body.innerText.includes('Остановлено') && document.body.innerText.includes('Париж')")
     }
+  }
   }
   const metrics = app.getAppMetrics()
   console.log('READY ' + JSON.stringify({
     pid: service.pid, launcher: service.launcher, port: service.port, electron: metrics.map(m => m.pid)
   }))
+  if (['offline','manual','overlap','diagnostics'].includes(mode)) {
+    assert.equal(await js("!!document.querySelector('.health button')"),false)
+    await js("document.querySelector('.diagnose').click()")
+    await delay(80)
+    assert.ok(await js("document.querySelector('dialog').open"))
+  }
+  if (mode === 'diagnostics') {
+    for (let i=0; i<100 && !await js("!!document.querySelector('.digest')"); i++) await delay(100)
+    assert.equal(await js("document.querySelectorAll('.indicators div').length"),3)
+    assert.equal(await js("document.querySelector('.diagnostics code').textContent"),service.storage.path)
+    assert.match(await js("document.querySelector('.digest').textContent"),/^[a-f0-9]{64}$/)
+    for (let i=0; i<50 && !await js("document.querySelector('dl').textContent.includes('completion')"); i++) await delay(100)
+    assert.match(await js("document.querySelector('dl').textContent"),/completion/)
+    const {clipboard, shell} = require('electron')
+    const {mock} = require('node:test')
+    const copy = mock.method(clipboard,'writeText',()=>{})
+    const open = mock.method(shell,'openPath',async ()=>'')
+    await js("document.querySelectorAll('.diagnostics > button').forEach(b=>b.click())")
+    await delay(250)
+    assert.deepEqual(copy.mock.calls[0].arguments,[service.storage.path])
+    assert.deepEqual(open.mock.calls[0].arguments,[require('node:fs').realpathSync.native(service.storage.path)])
+    mock.restoreAll()
+  }
   if (mode === 'offline') {
     assert.equal(await js('navigator.onLine'), false)
-    await js("document.querySelector('button').click()")
+    await js("document.querySelector('.health button').click()")
     await delay(500)
     await waitFor('online')
   }
   const feedback = () => js("document.querySelector('.feedback').textContent")
   async function clickTwice() {
-    await js("document.querySelector('button').click(); document.querySelector('button').click()")
+    await js("document.querySelector('.health button').click(); document.querySelector('.health button').click()")
     await delay(100)
-    assert.equal(await js("document.querySelector('button').disabled"), true)
+    assert.equal(await js("document.querySelector('.health button').disabled"), true)
     assert.match(await feedback(), /Проверяем/)
   }
   if (mode === 'manual') {
@@ -105,7 +260,7 @@ async function run() {
     await clickTwice()
     await delay(600)
     assert.deepEqual(replies, [200])
-    assert.equal(await js("document.querySelector('button').disabled"), false)
+    assert.equal(await js("document.querySelector('.health button').disabled"), false)
     const success = await feedback()
     assert.match(success, /Проверка пройдена/)
     await delay(3200)

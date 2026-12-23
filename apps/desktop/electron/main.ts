@@ -1,10 +1,11 @@
-import { app, BrowserWindow, ipcMain, protocol, session } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, protocol, session, shell } from 'electron'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { origin, start } from './backend'
+import { origin, start, storageDirectory } from './backend'
 
 const page = origin + '/index.html'
-app.setPath('userData', join(process.env.LOCALAPPDATA!, 'UniversalAI', 'profile'))
+app.setPath('userData', join(process.env.LOCALAPPDATA!, 'UniversalAI',
+  process.env.UNIVERSAL_TEST ? 'tests/profile' : 'profile'))
 if (!app.requestSingleInstanceLock()) app.exit(0)
 app.commandLine.appendSwitch('disable-background-networking')
 app.commandLine.appendSwitch('disable-component-update')
@@ -46,7 +47,32 @@ export const ready = app.whenReady().then(async () => {
   })
   app.on('window-all-closed', () => app.quit())
   const wc = window.webContents
-  const allowed = new Set(['state','models','history','save','rename','delete','send','cancel'])
+  const allowed = new Set(['state','models','details','history','save','rename','delete','send','cancel',
+    'resources','policy','release','library','refresh','forget','stopScan','recommend','assess'])
+  ipcMain.handle('pick-models', async (event, kind, ...extra) => {
+    if (event.sender !== wc || event.senderFrame !== wc.mainFrame || event.senderFrame.url !== page ||
+        extra.length || !['files','folder'].includes(kind)) throw Error('Forbidden')
+    const folder = kind === 'folder'
+    const result = await dialog.showOpenDialog(window, folder ? {
+      title: 'Добавить папку и вложенные папки для чтения GGUF', properties: ['openDirectory']
+    } : {
+      title: 'Добавить локальные GGUF', properties: ['openFile','multiSelections'],
+      filters: [{name:'GGUF', extensions:['gguf']}]
+    })
+    if (result.canceled) return null
+    return service.call('register', {paths:result.filePaths,folder}, () => {})
+  })
+  ipcMain.handle('storage', async (event, action, ...extra) => {
+    if (event.sender !== wc || event.senderFrame !== wc.mainFrame || event.senderFrame.url !== page ||
+        extra.length || !['info','copy','open'].includes(action)) throw Error('Forbidden')
+    const storage = service.storage
+    try {
+      if (action === 'info') return storage
+      if (action === 'copy') clipboard.writeText(storage.path)
+      else if (await shell.openPath(await storageDirectory(storage.path))) return false
+      return true
+    } catch { return false }
+  })
   ipcMain.handle('chat', (event, action, payload) => {
     if (event.sender !== wc || event.senderFrame !== wc.mainFrame || event.senderFrame.url !== page ||
         !allowed.has(action) || !payload || typeof payload !== 'object' || Array.isArray(payload))

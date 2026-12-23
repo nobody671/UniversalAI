@@ -1,16 +1,47 @@
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
 
 
+class Policy(Strict):
+    mode: Literal["auto", "manual"] = "auto"
+    residents: int = Field(0, ge=0)
+    parallel: int = Field(1, ge=0)
+    unit: Literal["GiB", "%"] = "GiB"
+    ram: float = Field(0, ge=0, allow_inf_nan=False)
+    gpu: float = Field(0, ge=0, allow_inf_nan=False)
+    retention: Literal["release", "timer", "pressure"] = "timer"
+    seconds: int = Field(300, ge=1, le=86400)
+
+    @model_validator(mode="after")
+    def check_budget(self):
+        if max(self.ram, self.gpu) > (100 if self.unit == "%" else 2**30):
+            raise ValueError("Недопустимый бюджет")
+        return self
+
+    def effective(self):
+        return Policy(parallel=2) if self.mode == "auto" else self
+
+    def cap(self, stats):
+        from budget import Cost, GIB
+        def convert(value, total):
+            if not value:
+                return 0
+            return max(1, int(value * (stats.get(total, 0) / 100 if self.unit == "%" else GIB)))
+        return Cost(convert(self.ram, "total"), convert(self.gpu, "gpuTotal"))
+
+
 class Preferences(Strict):
+    placement: Literal["gpu", "cpu"] = "gpu"
     model: str = Field("", max_length=160)
     context: int = Field(4096, ge=1024, le=16384, multiple_of=512)
     name: str = Field("UniversalAI", max_length=48)
@@ -52,6 +83,19 @@ def pack(prefs, history, text):
     return messages, len(history) - len(pairs)
 
 
+def backup_v1(db: sqlite3.Connection, path: Path) -> None:
+    target = path.with_name(f"{path.stem}.before-v2-{uuid4().hex}.db")
+    pending = target.with_suffix(".partial")
+    pending.touch(exist_ok=False)
+    with closing(sqlite3.connect(pending)) as copy:
+        db.backup(copy)
+        if (copy.execute("PRAGMA user_version").fetchone()[0] != 1
+                or copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+                or copy.execute("PRAGMA foreign_key_check").fetchone()):
+            raise RuntimeError("Резервная копия не прошла проверку. Переход на v2 остановлен.")
+    pending.rename(target)
+
+
 class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,8 +103,15 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 1:
+        if version > 2:
+            self.db.close()
             raise RuntimeError("База создана более новой версией")
+        if version == 1:
+            try:
+                backup_v1(self.db, path)
+            except Exception:
+                self.db.close()
+                raise
         if not version:
             self.db.executescript("""
                 BEGIN;
@@ -75,8 +126,26 @@ class Store:
                 PRAGMA user_version=1;
                 COMMIT;
             """)
+        if version < 2:
+            self.db.executescript("""
+                BEGIN;
+                CREATE TABLE library_sources(
+                    id TEXT PRIMARY KEY, location TEXT UNIQUE NOT NULL, path TEXT NOT NULL,
+                    folder INTEGER NOT NULL, snapshot TEXT NOT NULL, checked TEXT NOT NULL
+                );
+                PRAGMA user_version=2;
+                COMMIT;
+            """)
         with self.db:
             self.db.execute("UPDATE turns SET status='interrupted' WHERE status='running'")
+
+    def policy(self):
+        row = self.db.execute("SELECT value FROM preferences WHERE id=2").fetchone()
+        return Policy.model_validate_json(row[0]) if row else Policy()
+
+    def save_policy(self, policy):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO preferences VALUES(2,?)", (policy.model_dump_json(),))
 
     def snapshot(self):
         chats = self.db.execute("SELECT id,title FROM conversations ORDER BY updated DESC,rowid DESC")
@@ -99,14 +168,14 @@ class Store:
             else:
                 self.db.execute("DELETE FROM conversations WHERE id=?", (chat,))
 
-    def begin(self, req):
+    def begin(self, req, label=None):
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO conversations(id,title) VALUES(?,?)",
                             (req.chat, req.text[:42]))
             self.db.execute("UPDATE conversations SET updated=CURRENT_TIMESTAMP WHERE id=?", (req.chat,))
             self.db.execute("""INSERT INTO turns(id,chat,question,model,answer,status,metrics)
                                 VALUES(?,?,?,?,'','running','{}')""",
-                            (req.id, req.chat, req.text, req.preferences.model))
+                            (req.id, req.chat, req.text, label or req.preferences.model))
 
     def finish(self, uid, answer, status, metrics):
         with self.db:

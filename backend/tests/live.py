@@ -9,7 +9,8 @@ import psutil
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from chat import Manager, Send, Cancel, resources
+from chat import Manager, Send, Cancel
+from hardware import resources
 from provider import Ollama
 from storage import Store, Preferences
 
@@ -18,9 +19,8 @@ async def main():
     provider = Ollama()
     try:
         models = await provider.models()
-        print(models, flush=True)
         name = sys.argv[1]
-        assert any(m["name"] == name for m in models)
+        assert any(m["name"] == name and m["digest"] == "0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0" for m in models)
         with tempfile.TemporaryDirectory(dir=os.environ["LOCALAPPDATA"]) as folder:
             store = Store(Path(folder) / "test.db")
             manager = Manager(store, provider)
@@ -38,8 +38,9 @@ async def main():
                 async def monitor():
                     while True:
                         samples.append(await asyncio.to_thread(resources))
-                        if provider.process and provider.process.poll() is None:
-                            tree = psutil.Process(provider.process.pid)
+                        worker = next((s.worker for s in manager.pool.sessions.values()), provider)
+                        if worker.process and worker.process.poll() is None:
+                            tree = psutil.Process(worker.process.pid)
                             resident.append(sum(p.memory_info().rss for p in [tree, *tree.children(recursive=True)]))
                         await asyncio.sleep(.2)
 
@@ -52,7 +53,8 @@ async def main():
                     event = json.loads(line)
                     answer += event.get("delta", "")
                     if index in (1, 3) and len(answer) > 40 and not stop:
-                        server = psutil.Process(provider.process.pid)
+                        worker = next(iter(manager.pool.sessions.values())).worker
+                        server = psutil.Process(worker.process.pid)
                         owned = [server, *server.children(recursive=True)]
                         stop = time.monotonic()
                         if index == 1:
@@ -63,16 +65,17 @@ async def main():
                 await asyncio.gather(sampler, return_exceptions=True)
                 print(index, event, answer[:350], flush=True)
                 if stop:
-                    print("stop seconds", time.monotonic() - stop, "server stopped", provider.process is None)
+                    print("stop seconds", time.monotonic() - stop, "server stopped", worker.process is None)
                     assert event["status"] == ("cancelled" if index == 1 else "error")
-                    assert provider.process is None
+                    assert worker.process is None
                     assert not psutil.wait_procs(owned, timeout=4)[1]
                     print("after stop", await asyncio.to_thread(resources))
                 else:
                     assert event["status"] == "done"
-                assert not manager.slot.locked()
+                assert not manager.jobs
                 print("max runner RSS", max(resident, default=0), "baseline", before, "samples", len(samples), "min available",
                       {k: min(v[k] or 0 for v in samples) for k in ("gpu", "ram")}, flush=True)
+            await manager.pool.close()
             store.db.close()
     finally:
         await provider.reset()

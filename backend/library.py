@@ -1,0 +1,261 @@
+"""User-selected GGUF references. The only writes are SQLite snapshots."""
+import asyncio
+import json
+import os
+import re
+import stat
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Event
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import HTTPException
+from pydantic import Field
+
+from catalog import VERIFIED, recommend
+from hardware import Monitor
+from compatibility import assess
+from gguf import Cancelled, InvalidGGUF, inspect_header
+from storage import Strict
+
+
+class Selection(Strict):
+    paths: list[str] = Field(min_length=1, max_length=32)
+    folder: bool
+
+
+class Reference(Strict):
+    id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class Criteria(Strict):
+    task: Literal["chat", "code", "vision"]
+    context: int = Field(ge=1024, le=16384)
+
+
+class Analysis(Strict):
+    context: int = Field(ge=1024, le=16384, multiple_of=512)
+    name: str = Field(default="", max_length=160)
+
+
+def describe_groups(entries):
+    groups, projectors = {}, {}
+    for item in entries:
+        path = Path(item["path"])
+        folder = os.path.normcase(str(path.parent))
+        if item["kind"] == "mmproj":
+            projectors.setdefault((folder, item["name"].casefold()), []).append(str(path))
+        if item["kind"] != "model" or item["parts"] == 1:
+            continue
+        match = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})", path.stem, re.I)
+        if match and (int(match[2]), int(match[3])) != (item["part"], item["parts"]):
+            item["groupError"] = "Номер части в имени расходится с заголовком."
+        ident = ("prefix", match[1].casefold()) if match else ("metadata", item["name"].casefold())
+        groups.setdefault((folder, ident), []).append(item)
+    for group in groups.values():
+        parts = {v["part"] for v in group}
+        first = next((v for v in group if v["part"] == 1), group[0])
+        error = None
+        fields = ("parts", "architecture", "quant", "context", "totalTensors", "format")
+        if len(parts) != len(group):
+            error = "Повторяются номера частей. Набор неоднозначен."
+        elif any(v.get("groupError") for v in group) or any(
+                len({v[k] for v in group if v.get(k)}) > 1 for k in fields):
+            error = "Противоречивые метаданные частей GGUF."
+        elif len(parts) != first["parts"]:
+            error = f"Неполный набор GGUF. Найдено {len(parts)} из {first['parts']} частей."
+        elif any(not v.get("directoryChecked") for v in group):
+            error = "Обновите все части для проверки структуры."
+        elif first.get("totalTensors") and sum(v["tensors"] for v in group) != first["totalTensors"]:
+            error = "Сумма тензоров расходится с заголовком набора."
+        total = sum(v["size"] for v in group)
+        for item in group:
+            item["present"] = len(parts)
+            if error:
+                item["groupError"] = error
+            else:
+                item.update(weightBytes=total, dimensions=first["dimensions"], name=first["name"])
+                for key in ("architecture", "quant", "context"):
+                    item[key] = first.get(key) or item.get(key)
+    for item in entries:
+        if item["kind"] == "model":
+            folder = os.path.normcase(os.path.dirname(item["path"]))
+            item["projectors"] = projectors.get((folder, item["name"].casefold()), [])
+
+
+def check_path(path: Path, folder: bool):
+    if (not path.is_absolute() or path == Path(path.anchor) or ".." in path.parts
+            or (os.name == "nt" and (len(path.drive) != 2 or ":" in str(path)[2:]))):
+        raise ValueError("Invalid path")
+    for item in [*reversed(path.parents), path]:
+        info = item.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+            raise ValueError("Link not allowed")
+    if folder:
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Not a folder")
+    elif not stat.S_ISREG(info.st_mode) or path.suffix.lower() != ".gguf" or info.st_nlink > 1:
+        raise ValueError("Not a standalone GGUF")
+
+
+def scan(selection: Selection, stop: Event):
+    result = []
+    visited = 0
+    for raw in dict.fromkeys(selection.paths):
+        root = Path(raw)
+        check_path(root, selection.folder)
+        files, skipped, warnings = [], 0, []
+        stack = [(root, selection.folder)]
+        while stack:
+            if stop.is_set():
+                raise Cancelled
+            path, folder = stack.pop()
+            try:
+                check_path(path, folder)
+                if folder:
+                    with os.scandir(path) as items:
+                        for item in items:
+                            if stop.is_set():
+                                raise Cancelled
+                            visited += 1
+                            if visited > 10000:
+                                raise OverflowError
+                            sub = item.is_dir(follow_symlinks=False)
+                            if sub or item.name.lower().endswith(".gguf"):
+                                stack.append((Path(item.path), sub))
+                else:
+                    if len(files) >= 500:
+                        raise OverflowError
+                    metadata = inspect_header(path, stop)
+                    files.append(dict(path=str(path), **metadata))
+            except (OSError, ValueError) as exc:
+                if path == root:
+                    raise
+                skipped += 1
+                if len(warnings) < 5:
+                    reason = str(exc) if isinstance(exc, InvalidGGUF) else "Недоступно или не поддерживается."
+                    warnings.append(f"{path.name} — {reason}")
+        result.append((root, dict(files=files, skipped=skipped, warnings=warnings)))
+    return result
+
+
+class Library:
+    def __init__(self, store):
+        self.db = store.db
+        self.stop = None
+
+    def snapshot(self):
+        sources, entries = [], {}
+        for row in self.db.execute("SELECT * FROM library_sources ORDER BY rowid"):
+            data = json.loads(row["snapshot"])
+            sources.append(dict(id=row["id"], path=row["path"], folder=bool(row["folder"]),
+                                warnings=data.get("warnings", []),
+                                checked=row["checked"], skipped=data["skipped"], count=len(data["files"])))
+            for item in data["files"]:
+                key = os.path.normcase(item["path"])
+                if key not in entries or entries[key]["checked"] <= row["checked"]:
+                    entries[key] = dict(item, checked=row["checked"])
+        describe_groups(entries.values())
+        return dict(sources=sources, entries=list(entries.values()),
+                    verified=[dict(digest=k, **v) for k, v in VERIFIED.items()])
+
+    async def register(self, selection: Selection):
+        if self.stop is not None:
+            raise HTTPException(409)
+        stop = self.stop = Event()
+        try:
+            rows = await asyncio.to_thread(scan, selection, stop)
+            if stop.is_set():
+                raise Cancelled
+            changed = 0
+            with self.db:
+                for root, data in rows:
+                    prior = self.db.execute("SELECT snapshot FROM library_sources WHERE location=?",
+                                            (os.path.normcase(str(root)),)).fetchone()
+                    if prior:
+                        def signatures(snapshot):
+                            return {f["path"]: (f["size"], f.get("modifiedNs")) for f in snapshot["files"]}
+                        old, new = signatures(json.loads(prior[0])), signatures(data)
+                        changed += sum(old.get(p) != new.get(p) for p in old.keys() | new.keys())
+                    self.db.execute("""INSERT INTO library_sources VALUES(?,?,?,?,?,?)
+                        ON CONFLICT(location) DO UPDATE SET snapshot=excluded.snapshot, folder=excluded.folder,
+                        checked=excluded.checked""", (uuid4().hex, os.path.normcase(str(root)),
+                        str(root), selection.folder, json.dumps(data), datetime.now(timezone.utc).isoformat()))
+            return dict(self.snapshot(), changed=changed)
+        except Cancelled:
+            return dict(error="Чтение отменено. Библиотека не изменилась.")
+        except OverflowError:
+            return dict(error="Слишком много объектов. Выберите папку меньшего размера.")
+        except InvalidGGUF as exc:
+            return dict(error=str(exc) + " Снимок не изменён.")
+        except (ValueError, OSError):
+            return dict(error="Путь недоступен, содержит ссылку или GGUF не поддерживается. Записи сохранены без изменений.")
+        finally:
+            stop.set()
+            self.stop = None
+
+
+def mount_library(api, library, provider, monitor=None):
+    monitor = monitor or Monitor()
+
+    @api.post("/v1/library")
+    async def listing():
+        return library.snapshot()
+
+    @api.post("/v1/assess")
+    async def assessment(req: Analysis):
+        try:
+            models = await provider.models()
+        except Exception:
+            models = []
+        selected = next((m for m in models if m["name"] == req.name), None)
+        if selected:
+            try:
+                selected.update(await provider.details(req.name))
+            except Exception:
+                pass  # The tag alone cannot supply cache geometry.
+        stats = await monitor.sample()
+        files = library.snapshot()["entries"]
+        return dict(models={m["name"]: assess(m, m["engine"], m.get("version"), stats, req.context)
+                            for m in models if not m.get("external")},
+                    files={m["path"]: assess(m, provider.files.engine, provider.files.version, stats, req.context)
+                           for m in files})
+
+    # Only Electron main can submit paths, from the native picker.
+    api.post("/v1/register")(library.register)
+
+    @api.post("/v1/refresh")
+    async def refresh(req: Reference):
+        source = library.db.execute("SELECT * FROM library_sources WHERE id=?", (req.id,)).fetchone()
+        if not source:
+            raise HTTPException(404)
+        return await library.register(Selection(paths=[source["path"]], folder=bool(source["folder"])))
+
+    @api.post("/v1/forget")
+    async def forget(req: Reference):
+        if library.stop:
+            raise HTTPException(409)
+        with library.db:
+            library.db.execute("DELETE FROM library_sources WHERE id=?", (req.id,))
+        return library.snapshot()
+
+    @api.post("/v1/stopScan")
+    async def cancel():
+        if library.stop:
+            library.stop.set()
+
+    @api.post("/v1/recommend")
+    async def suggest(req: Criteria):
+        models = await provider.models()
+        stats = await monitor.sample()
+        result = recommend(models, stats, req.task, req.context)
+        if "name" in result:
+            model = next(m for m in models if m["name"] == result["name"])
+            model.update(await provider.details(model["name"]))
+            report = assess(model, model["engine"], model.get("version"), stats, req.context)
+            if report["status"] not in ("likely", "tested"):
+                return {"reason": report["reasons"][0]}
+            if report["memory"]["placement"] != "GPU":
+                return {"reason": " ".join(report["memory"]["advice"])}
+        return result

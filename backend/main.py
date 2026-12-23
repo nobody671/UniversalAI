@@ -1,6 +1,7 @@
 """Authenticated loopback session for the desktop."""
 from contextlib import asynccontextmanager
 from pathlib import Path
+import asyncio
 import os
 import re
 import secrets
@@ -18,6 +19,9 @@ from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from chat import Manager, mount
+from library import Library, mount_library
+from llamacpp import LlamaCpp
+from providers import Providers
 from provider import Ollama
 from storage import Store
 
@@ -31,18 +35,29 @@ class Health(BaseModel):
 
 def create_api(port: int, token: bytes) -> FastAPI:
     folder = Path(os.environ["LOCALAPPDATA"]) / "UniversalAI"
-    filename = "tests/smoke.db" if os.environ.get("UNIVERSAL_TEST") == "1" else "data/universalai.db"
+    filename = {"1": "tests/smoke.db", "direct": "tests/direct.db"}.get(
+        os.environ.get("UNIVERSAL_TEST"), "data/universalai.db")
     store = Store(folder / filename)
-    provider = Ollama()
+    library = Library(store)
+    runtime_root = folder / "tests" / "isolated" if os.environ.get("UNIVERSAL_TEST") == "1" else folder
+    provider = Providers(Ollama(), LlamaCpp(runtime_root, library))
 
     @asynccontextmanager
     async def lifetime(app):
-        yield
-        await provider.reset()
-        store.db.close()
+        watch = asyncio.create_task(manager.pool.watch())
+        try:
+            yield
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+            await manager.pool.close()
+            await provider.reset()
+            store.db.close()
 
     api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifetime)
-    mount(api, Manager(store, provider))
+    manager = Manager(store, provider)
+    mount(api, manager)
+    mount_library(api, library, provider, manager.monitor)
 
     @api.exception_handler(RequestValidationError)
     async def invalid(request, exc):

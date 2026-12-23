@@ -58,7 +58,7 @@ function App() {
   }, [])
   const busy = feedback === 'checking'
   const health = <section className="health">
-      <h1 role="status" data-state={status}>{messages[status]}</h1>
+      <strong>{messages[status]}</strong>
       <button onClick={() => manual.current()} disabled={busy || status === 'starting'} aria-busy={busy}>
         {busy ? 'Проверяем…' : 'Проверить соединение'}
       </button>
@@ -67,7 +67,8 @@ function App() {
       </p>
       <small>Проверено <time>{time || '—'}</time></small>
     </section>
-  return <Chat online={status === 'online'} health={health}/>
+  return <Chat online={status === 'online'} health={health}
+    core={<h1 role="status" data-state={status}>{messages[status]}</h1>}/>
 }
 
 createRoot(document.getElementById('root')!).render(<App/>)

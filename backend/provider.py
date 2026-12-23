@@ -4,22 +4,28 @@ import json
 import os
 import re
 import socket
-import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Protocol
 
 import httpx
 import psutil
-from windows_job import Job
+from windows_runtime import start_owned
+from providers import ProviderError
 
-# Test evidence is tied to exact weights and template, independent of user-defined tags.
-VERIFIED = {"0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0": "Apache 2.0"}
+from catalog import VERIFIED
+from gguf import dimensions
 
 
 class Provider(Protocol):
+    key: str
+    engine: str
+    version: str | None
+    def spawn(self) -> "Provider": ...
+    async def resident(self, model: dict) -> tuple[bool, int | None]: ...
     async def models(self) -> list[dict]: ...
-    def stream(self, name: str, messages: list[dict], context: int) -> AsyncIterator[dict]: ...
+    async def details(self, name: str) -> dict: ...
+    def stream(self, name: str, messages: list[dict], context: int, placement: str) -> AsyncIterator[dict]: ...
     async def reset(self) -> None: ...
 
 
@@ -33,11 +39,36 @@ def local(item: dict) -> bool:
 
 
 class Ollama:
+    key = "ollama"
+    engine = "Ollama"
+    version = None
+    dynamic = True
+    managed = False
+    expected = None
+
     def __init__(self):
         self.process = None
         self.client = None
         self.lock = asyncio.Lock()
         self.job = None
+
+    def spawn(self):
+        worker = type(self)()
+        worker.managed = True
+        return worker
+
+    def owns_listener(self):
+        if not self.process or self.process.poll() is not None:
+            return False
+        return any(s.status == psutil.CONN_LISTEN and s.laddr == ("127.0.0.1", self.port)
+                   for s in psutil.Process(self.process.pid).net_connections(kind="tcp"))
+
+    async def resident(self, model):
+        if not self.client or not await asyncio.to_thread(self.owns_listener):
+            return False, None
+        rows = (await self.client.get("ps")).raise_for_status().json()["models"]
+        active = next((m for m in rows if m["digest"] == model["digest"]), None)
+        return bool(active), active.get("size_vram") if active else None
 
     async def connect(self) -> httpx.AsyncClient:
         async with self.lock:
@@ -53,16 +84,8 @@ class Ollama:
                    "TEMP", "TMP", "APPDATA", "OLLAMA_MODELS") if k in os.environ}
             env.update(OLLAMA_HOST=address, OLLAMA_NO_CLOUD="1", OLLAMA_NUM_PARALLEL="1",
                        OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_KEEP_ALIVE="0", OLLAMA_DEBUG="0")
-            self.process = subprocess.Popen(
-                [str(exe), "serve"], env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            try:
-                self.job = Job(self.process)
-            except OSError:
-                self.process.kill()
-                raise
+            self.port = port
+            self.process, self.job = start_owned([str(exe), "serve"], exe.parent, env, capture=False)
             client = httpx.AsyncClient(base_url=f"http://{address}/api/", trust_env=False,
                                        follow_redirects=False, timeout=5)
             try:
@@ -70,8 +93,11 @@ class Ollama:
                     if self.process.poll() is not None:
                         break
                     try:
-                        (await client.get("version")).raise_for_status()
-                        if self.process.poll() is None:
+                        if not await asyncio.to_thread(self.owns_listener):
+                            await asyncio.sleep(.1)
+                            continue
+                        self.version = (await client.get("version")).raise_for_status().json().get("version")
+                        if await asyncio.to_thread(self.owns_listener):
                             self.client = client
                             return client
                     except httpx.HTTPError:
@@ -87,11 +113,11 @@ class Ollama:
         if self.client:
             await self.client.aclose()
             self.client = None
-        if self.process and self.process.poll() is None:
-            await asyncio.to_thread(stop_tree, self.process)
         if self.job:
             self.job.close()
             self.job = None
+        if self.process:
+            await asyncio.to_thread(self.process.wait, 4)
         self.process = None
 
     async def reset(self):
@@ -103,13 +129,30 @@ class Ollama:
         tags, active = await asyncio.gather(client.get("tags"), client.get("ps"))
         running = {m["digest"]: m for m in active.raise_for_status().json()["models"]}
         return [dict(name=m["name"], size=m["size"], digest=m["digest"],
-                     verified=VERIFIED.get(m["digest"]),
+                     version=self.version, engine=self.engine,
+                     verified=VERIFIED.get(m["digest"], {}).get("license")
+                     if self.version and VERIFIED.get(m["digest"], {}).get("version") == self.version else None,
+                     family=m["details"].get("family"), parameters=m["details"].get("parameter_size"),
+                     format=m["details"].get("format"), modified=m.get("modified_at"),
                      loaded=m["digest"] in running,
                      vram=running.get(m["digest"], {}).get("size_vram"),
                      quant=m["details"].get("quantization_level"))
                 for m in tags.raise_for_status().json()["models"] if local(m)]
 
-    async def stream(self, name, messages, context):
+    async def details(self, name: str) -> dict:
+        if not any(model["name"] == name for model in await self.models()):
+            raise ValueError("Модель недоступна")
+        client = await self.connect()
+        info = (await client.post("show", json={"model": name})).raise_for_status().json()
+        if info.get("remote_host") or info.get("remote_model"):
+            raise ValueError("Ожидалась локальная модель")
+        metadata = info.get("model_info", {})
+        arch = metadata.get("general.architecture")
+        return dict(context=metadata.get(f"{arch}.context_length"), architecture=arch,
+                    dimensions=dimensions(metadata, arch),
+                    capabilities=info.get("capabilities", []), version=self.version)
+
+    async def stream(self, name, messages, context, placement="gpu"):
         client = await self.connect()
         info = (await client.post("show", json={"model": name})).raise_for_status().json()
         if info.get("remote_host") or info.get("remote_model") or "completion" not in info.get("capabilities", []):
@@ -118,8 +161,16 @@ class Ollama:
                         if k.endswith(".context_length")), None)
         if not maximum or context > maximum:
             raise ValueError("Размер контекста не поддерживается моделью")
-        payload = dict(model=name, messages=messages, stream=True, keep_alive=0,
+        if self.managed:
+            tags = (await client.get("tags")).raise_for_status().json()["models"]
+            if not await asyncio.to_thread(self.owns_listener):
+                raise ProviderError("Не подтверждён локальный сервер модели.")
+            if not any(local(m) and m["name"] == name and m["digest"] == self.expected for m in tags):
+                raise ProviderError("Изменилась сборка модели. Обновите список.")
+        payload = dict(model=name, messages=messages, stream=True, keep_alive=-1 if self.managed else 0,
                        options={"num_ctx": context, "num_predict": min(context // 2, 2048)})
+        if placement == "cpu":
+            payload["options"]["num_gpu"] = 0
         if "thinking" in info.get("capabilities", []):
             payload["think"] = False
         async with client.stream("POST", "chat", json=payload, timeout=90) as response:
@@ -140,21 +191,3 @@ class Ollama:
                            "limit": data.get("done_reason") == "length"}
                     return
             raise RuntimeError("Поток оборвался")
-
-
-def stop_tree(process):
-    # Only the private server and its descendants. Never touch a shared runtime.
-    try:
-        children = psutil.Process(process.pid).children(recursive=True)
-    except psutil.NoSuchProcess:
-        children = []
-    process.terminate()
-    for child in children:
-        try:
-            child.kill()
-        except psutil.NoSuchProcess:
-            pass
-    process.wait(timeout=2)
-    if psutil.wait_procs(children, timeout=2)[1]:
-        raise RuntimeError("Движок ещё занят")
-

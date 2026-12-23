@@ -16,7 +16,7 @@ button:disabled, select:disabled { opacity:.55; cursor:default }
 small, footer, .meta, .title button, p, label { color:var(--muted); font-size:13px }
 .caption { letter-spacing:1.6px; font-size:11px; font-weight:700; margin:12px 10px 0 }
 nav { overflow:auto; flex:1 }
-nav button, .settings { background:transparent; width:100%; text-align:left; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+nav button, .settings, .models { background:transparent; width:100%; text-align:left; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 .active { background:#203746; color:#a0f4e3 }
 .health { order:5; border-top:1px solid var(--line); padding-top:12px; text-align:center }
 h1 { font-size:14px; margin:0 0 8px; font-weight:600; color:#ffb996 }
@@ -55,3 +55,63 @@ label :is(input:not([type=checkbox]), textarea, select) { display:block; width:1
 dialog textarea { resize:vertical; min-height:64px }
 dialog button { margin:14px 8px 0 0 }
 form { display:inline }
+.indicators { order:5; border-top:1px solid var(--line); padding-top:10px }
+.indicators div { display:flex; justify-content:space-between; gap:8px; padding:4px; color:var(--muted); font-size:13px }
+.indicators h1, .indicators span { font-size:13px; font-weight:500; text-align:right; margin:0 }
+.indicators [data-ready=true], .diagnostics strong { color:var(--mint) }
+.indicators [data-ready=false] { color:#ffc398 }
+.diagnose { width:100%; margin-top:10px }
+dialog:has(.diagnostics) { width:570px; max-height:90vh; padding:20px 24px }
+dialog h2 { margin:0 0 14px }
+.diagnostics h3 { font-size:15px; border-top:1px solid var(--line); padding-top:12px; margin:14px 0 8px }
+.diagnostics code,.diagnostics small { display:block; margin-top:5px }
+.diagnostics dl { display:grid; grid-template-columns:42% 1fr; gap:6px; font-size:13px }
+.diagnostics dt { color:var(--muted) }
+.diagnostics dd { margin:0; min-width:0 }
+.digest { font:12px Consolas,monospace }
+.diagnostics button { margin-top:8px }
+.diagnostics .health { padding:0; border:none; text-align:left }
+.diagnostics .health button { margin:0 0 0 16px; width:auto }
+.diagnostics .feedback:empty { display:none }
+dialog:has(.library) { width:720px; max-height:88vh; padding:24px }
+.library .tabs { display:flex; gap:4px; background:#0c1726; padding:4px; border-radius:12px; margin-bottom:16px }
+.library .tabs button { margin:0; flex:1; background:transparent }
+.library .tabs [aria-pressed=true] { color:var(--mint); background:#203746 }
+.library input { width:100% }
+.library h3 { margin:20px 0 8px; font-size:16px }
+.library .card,.library .source { background:#0d1928; padding:14px; border-radius:12px; margin-top:10px }
+.library .source { border:1px solid var(--line); background:transparent }
+.library small,.library code { display:block; margin-top:6px; font-size:12px }
+.library p { margin:6px 0; line-height:1.55 }
+.library .use,.library [role=status] { color:var(--mint) }
+.library [role=status]:not(:empty) { margin:12px 0 }
+.library button { margin-top:8px; font-size:14px }
+.library .source button { padding:5px 9px; font-size:13px }
+.analysisBar { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; color:var(--muted) }
+.analysisBar button { margin:0 }
+.compat { margin:12px 0; padding:12px; border:1px solid var(--line); border-radius:10px }
+.compat summary { cursor:pointer; font-size:14px }
+.compat strong { color:#b3caec }
+.compat[data-result=tested] strong { color:var(--mint) }
+.compat[data-result=blocked] strong { color:#ffc481 }
+.compat p { font-size:14px; color:#ccd8e7 }
+.compat h4 { margin:14px 0 6px }
+@media (max-height:650px) {
+  aside { gap:5px; padding-block:8px }
+  .brand { padding-bottom:0 }
+  .caption { margin-top:4px }
+}
+
+dialog:has(.resources) { width:660px; max-height:90vh }
+.resources .grid>div,.allocation { background:#0c1928; border-radius:12px; padding:14px; margin-bottom:8px }
+.resources strong,.resources small { display:block; margin:4px 0 }
+.resources meter { width:100%; height:12px }
+.resources meter::-webkit-meter-optimum-value { background:var(--mint) }
+.resources h3 { font-size:15px; margin:18px 0 10px }
+.resources form { display:block; border-top:1px solid var(--line); margin-top:16px; padding-top:14px }
+.resources [role=status],.allocation>div { color:var(--mint); font-size:13px }
+.allocation>div { display:flex; align-items:center; justify-content:space-between; margin-top:6px }
+.allocation button { margin:0; padding:6px 12px }
+.resource-button { background:transparent; text-align:left }
+aside { overflow-y:auto }
+nav { min-height:46px }

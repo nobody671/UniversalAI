@@ -6,7 +6,8 @@ from pathlib import Path
 from uuid import uuid4
 from pydantic import ValidationError
 
-from chat import Manager, Send, Cancel, admit
+from chat import Manager, Send, Cancel
+from budget import estimate, shortage
 from provider import local
 from storage import Store, Preferences, pack
 
@@ -15,7 +16,7 @@ class Fake:
     async def models(self):
         return [{"name": "fixture", "size": 1}]
 
-    async def stream(self, name, messages, context):
+    async def stream(self, name, messages, context, placement):
         yield {"delta": "ответ"}
         if messages[-1]["content"] == "wait":
             await asyncio.sleep(10)
@@ -37,6 +38,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.path)
         self.addCleanup(lambda: self.store.db.close())
         self.manager = Manager(self.store, Fake())
+        from unittest.mock import AsyncMock
+        self.manager.monitor.sample = AsyncMock(return_value=dict(ram=16*2**30, gpu=None))
 
     def test_cloud(self):
         row = dict(name="test:4b", size=50, details={"format": "gguf"})
@@ -46,8 +49,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(local(row | change))
 
     def test_budget(self):
-        with self.assertRaises(ValueError):
-            admit({"size": 4e9}, {"ram": 2e9, "gpu": None}, 4096)
+        need = estimate({"size": 4_000_000_000}, 4096, "cpu")
+        self.assertTrue(shortage({"ram": 2_000_000_000, "gpu": None}, need, need))
         with self.assertRaises(ValueError):
             pack(Preferences(), [], "я" * 3000)
 
@@ -68,7 +71,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         req.preferences.model = "not-installed"
         stream = (await self.manager.generate(req)).body_iterator
         self.assertEqual([json.loads(s)["status"] async for s in stream][-1], "error")
-        self.assertFalse(self.manager.slot.locked())
+        self.assertFalse(self.manager.jobs)
         self.assertFalse(self.store.history(req.chat))
 
     def test_interrupted(self):
@@ -104,6 +107,6 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         for req, stream in [(second, b), (first, a)]:
             await self.manager.cancel(Cancel(id=req.id))
             self.assertEqual([json.loads(s)["status"] async for s in stream][-1], "cancelled")
-        self.assertFalse(self.manager.slot.locked())
         self.assertFalse(self.manager.jobs)
+        self.assertFalse(self.manager.pool.sessions)
 
