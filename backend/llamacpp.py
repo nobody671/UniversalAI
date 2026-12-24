@@ -17,7 +17,7 @@ from contextlib import ExitStack
 from compatibility import memory
 from gguf import inspect_header
 from library import check_path
-from providers import ProviderError
+from providers import ProviderError, engine_error, reject_response
 from windows_runtime import SecretPipe, lock_source, start_owned
 
 
@@ -101,7 +101,7 @@ async def events(response):
             break
         obj = json.loads(data)
         if obj.get("error"):
-            raise ProviderError("Движок сообщил об ошибке генерации.")
+            raise engine_error(obj["error"])
         if obj.get("choices"):
             choice = obj["choices"][0]
             text = choice.get("delta", {}).get("content")
@@ -284,7 +284,7 @@ class LlamaCpp:
             async with self.client.stream("POST", "v1/chat/completions", json=payload,
                                           headers=self.headers, timeout=90) as response:
                 if response.status_code != 200:
-                    raise ProviderError("Движок отклонил запрос. Проверьте шаблон и контекст GGUF.")
+                    await reject_response(response, "Движок отклонил запрос. Проверьте шаблон и контекст GGUF.")
                 async for part in events(response):
                     if part.get("done"):
                         part.update(load=elapsed, gpuLayers=self.layers)

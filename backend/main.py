@@ -36,8 +36,12 @@ class Health(BaseModel):
 
 def create_api(port: int, token: bytes) -> FastAPI:
     folder = Path(os.environ["LOCALAPPDATA"]) / "UniversalAI"
-    filename = {"1": "tests/smoke.db", "direct": "tests/direct.db"}.get(
-        os.environ.get("UNIVERSAL_TEST"), "data/universalai.db")
+    profile = os.environ.get("UNIVERSAL_TEST", "")
+    if re.fullmatch(r"trial-[a-f0-9]{32}", profile):
+        filename = f"tests/multimodel/{profile}/chat.db"
+    else:
+        # Never route a misspelled test profile to the user's database.
+        filename = {"": "data/universalai.db", "1": "tests/smoke.db", "direct": "tests/direct.db"}[profile]
     store = Store(folder / filename)
     library = Library(store)
     runtime_root = folder / "tests" / "isolated" if os.environ.get("UNIVERSAL_TEST") == "1" else folder

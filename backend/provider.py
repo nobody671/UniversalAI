@@ -11,7 +11,7 @@ from typing import Protocol
 import httpx
 import psutil
 from windows_runtime import start_owned
-from providers import ProviderError
+from providers import ProviderError, engine_error, reject_response
 
 from catalog import VERIFIED
 from gguf import dimensions
@@ -180,13 +180,14 @@ class Ollama:
         if "thinking" in info.get("capabilities", []):
             payload["think"] = False
         async with client.stream("POST", "chat", json=payload, timeout=90) as response:
-            response.raise_for_status()
+            if response.status_code != 200:
+                await reject_response(response, "Локальный движок отклонил запрос.")
             async for line in response.aiter_lines():
                 if not line:
                     continue
                 data = json.loads(line)
                 if data.get("error"):
-                    raise RuntimeError("Ошибка генерации")
+                    raise engine_error(data["error"])
                 if text := data.get("message", {}).get("content"):
                     yield {"delta": text}
                 if data.get("done"):

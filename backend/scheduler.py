@@ -49,7 +49,11 @@ class Scheduler:
                     if reason != ticket.reason:
                         emit(dict(status="queued", reason=reason))
                         ticket.reason = reason
-                    ticket.retry = time.monotonic() + .25
+                    # Retry together at the next pending wake-up. Independent timers
+                    # let older background jobs bypass a waiting user by milliseconds.
+                    checked = time.monotonic()
+                    ticket.retry = min((t.retry for t in self.waiting.values()
+                                        if t.retry > checked), default=checked + .25)
                 await asyncio.sleep(.05)
         finally:
             self.waiting.pop(req.id, None)

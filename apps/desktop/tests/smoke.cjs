@@ -10,20 +10,23 @@ function alive(pid) {
   try { process.kill(pid, 0); return true } catch { return false }
 }
 
+const profile = 'trial-' + require('node:crypto').randomBytes(16).toString('hex')
 async function cycle(mode) {
   const t = Date.now()
   const child = spawn(electron, [path.join(__dirname, 'window.cjs'), mode], {
-    stdio: ['ignore', 'pipe', 'inherit']
+    stdio: ['ignore', 'pipe', 'inherit'], env: {...process.env, TRIAL_PROFILE:profile}
   })
-  const watchdog = setTimeout(() => child.kill(), ['live','direct','dual'].includes(mode) ? 250000 : 30000)
+  const watchdog = setTimeout(() => child.kill(), ['live','direct','dual','fresh','resumeUI','breakUI','recoverUI'].includes(mode) ? 250000 : 30000)
   const ended = once(child, 'exit')
   let info
   for await (const line of require('node:readline').createInterface({input: child.stdout})) {
+    if (mode==='endurance' && line.startsWith('BEAT ')) watchdog.refresh()
+    if (line.startsWith('ENDURANCE ')) console.log(line)
     if (line.startsWith('ESTIMATE ')) console.log(line)
     if (!line.startsWith('READY ')) continue
     info = JSON.parse(line.slice(6))
     console.log(mode, Date.now()-t, 'ms', info)
-    if (mode === 'crash') child.kill()
+    if (['crash','breakUI'].includes(mode)) child.kill()
     if (mode === 'measure') {
       const ids = [...new Set([...info.electron, info.launcher, info.pid])].join(',')
       execFileSync('powershell.exe', ['-NoProfile', '-Command', `
@@ -44,7 +47,7 @@ async function cycle(mode) {
   const [code] = await ended
   clearTimeout(watchdog)
   assert.ok(info)
-  if (mode !== 'crash') assert.equal(code, 0)
+  if (!['crash','breakUI'].includes(mode)) assert.equal(code, 0)
   const ids = [info.pid, info.launcher, ...info.electron]
   for (let n=0; n<60 && ids.some(alive); n++) await delay(100)
   assert.deepEqual(ids.filter(alive), [])

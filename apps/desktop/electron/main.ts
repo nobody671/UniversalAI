@@ -4,8 +4,10 @@ import { join } from 'node:path'
 import { origin, start, storageDirectory } from './backend'
 
 const page = origin + '/index.html'
+const testProfile = process.env.UNIVERSAL_TEST
 app.setPath('userData', join(process.env.LOCALAPPDATA!, 'UniversalAI',
-  process.env.UNIVERSAL_TEST ? 'tests/profile' : 'profile'))
+  testProfile && /^trial-[a-f0-9]{32}$/.test(testProfile)
+    ? 'tests/multimodel/' + testProfile + '/profile' : testProfile ? 'tests/profile' : 'profile'))
 if (!app.requestSingleInstanceLock()) app.exit(0)
 app.commandLine.appendSwitch('disable-background-networking')
 app.commandLine.appendSwitch('disable-component-update')

@@ -2,11 +2,16 @@
 const { app, session } = require('electron')
 process.env.UNIVERSAL_TEST = '1'
 const mode = process.argv.at(-1)
+const trial = ['endurance','fresh','resumeUI','breakUI','recoverUI'].includes(mode)
+if (trial) {
+  require('node:assert/strict').match(process.env.TRIAL_PROFILE, /^trial-[a-f0-9]{32}$/)
+  process.env.UNIVERSAL_TEST = process.env.TRIAL_PROFILE
+}
 if (['dual','direct'].includes(mode)) process.env.UNIVERSAL_TEST = 'direct'
-if (!['live','restore','diagnostics','dual'].includes(mode)) {
+if (!['live','restore','diagnostics','dual','breakUI','recoverUI'].includes(mode)) {
   process.env.OLLAMA_MODELS = require('node:path').join(process.env.LOCALAPPDATA,'UniversalAI/tests/empty-models')
 }
-if (mode === 'offline' || mode === 'live') {
+if (trial || mode === 'offline' || mode === 'live') {
   app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND')
   app.whenReady().then(() => session.fromPartition('local').enableNetworkEmulation({ offline: true }))
 }
@@ -16,9 +21,13 @@ const assert = require('node:assert/strict')
 
 async function run() {
   const { window, service } = await ready
-  if (mode === 'offline' || mode === 'live') {
+  let externalRequests = 0
+  if (trial || mode === 'offline' || mode === 'live') {
     const client = window.webContents.debugger
     client.attach()
+    if (trial) client.on('message',(_,method,params)=>{
+      if (method==='Network.requestWillBeSent' && /^(https?|wss?):/i.test(params.request.url)) externalRequests++
+    })
     await client.sendCommand('Network.enable')
     await client.sendCommand('Network.emulateNetworkConditions', {
       offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0
@@ -42,6 +51,32 @@ async function run() {
   assert.equal(await js("typeof require + typeof process + Object.keys(window.core).join()"), 'undefinedundefinedcheck')
   assert.equal(await js("document.documentElement.lang"), 'ru')
   assert.ok(window.isVisible())
+  if (mode === 'endurance') {
+    // Chromium defers dialog close events in a minimized renderer. Exercise visible-time behavior.
+    window.webContents.setBackgroundThrottling(false)
+    window.minimize()
+    const started = performance.now()
+    const worst = []
+    let cycles = 0
+    while (performance.now()-started < 45*60000) {
+      const t = performance.now()
+      await waitFor('online')
+      for(let n=0;n<100 && !await js("document.querySelector('.models')?.disabled===false");n++) await delay(100)
+      await js("document.querySelector('.models').click()")
+      for(let n=0;n<100 && !await js("document.querySelector('.add-model')?.dataset.open==='true'");n++) await delay(100)
+      assert.ok(await js("document.querySelector('.add-model')?.dataset.open==='true'"),
+                await js("document.querySelector('dialog').innerText.slice(0,200)"))
+      await js("document.querySelectorAll('.library .tabs button')[2].click()")
+      await delay(200)
+      assert.equal(await js("document.querySelectorAll('.library .card').length"),2)
+      await js("document.querySelector('dialog > button:last-child').click()")
+      assert.ok(!await js("document.querySelector('dialog').open"))
+      worst.push(performance.now()-t)
+      console.log('BEAT',++cycles)
+      await delay(15000)
+    }
+    console.log('ENDURANCE',cycles,Math.round(Math.max(...worst)),Math.round(performance.now()-started))
+  } else if (trial) await require('./first-run.cjs')(mode,window,js)
   if (['dual','resources','direct'].includes(mode) || mode === 'library' || mode === 'live' || mode === 'restore') {
     const wait = async (condition, seconds = 15) => {
       for (let n=0; n<seconds*10; n++) {
@@ -261,6 +296,7 @@ async function run() {
     }
   }
   }
+  if (trial) assert.equal(externalRequests,0)
   const metrics = app.getAppMetrics()
   console.log('READY ' + JSON.stringify({
     pid: service.pid, launcher: service.launcher, port: service.port, electron: metrics.map(m => m.pid)
@@ -348,7 +384,7 @@ async function run() {
   } else if (mode === 'renderer') {
     window.webContents.forcefullyCrashRenderer()
     return
-  } else if (mode === 'measure' || mode === 'crash') {
+  } else if (mode === 'measure' || mode === 'crash' || mode === 'breakUI') {
     await delay(12000)
   }
   window.close()

@@ -122,7 +122,7 @@ async def run(folder):
                 async for line in response.body_iterator:
                     event = json.loads(line)
                     answer += event.get("delta", "")
-                    if action and stopped is None and len(answer) > 4:
+                    if action and stopped is None and event.get("delta"):
                         stopped = time.monotonic()
                         if action == "kill":
                             direct.worker.process.kill()
@@ -133,7 +133,8 @@ async def run(folder):
                 await asyncio.gather(watcher, return_exceptions=True)
             print(placement, action or "normal", event, answer[:80], "seconds", round(time.monotonic()-start,3),
                   "stop", round(time.monotonic()-stopped,3) if stopped else None, flush=True)
-            assert event["status"] == {"kill":"error","cancel":"cancelled","":"done"}[action]
+            assert not action or stopped is not None, (action, "no live interruption", event)
+            assert event["status"] == {"kill":"error","cancel":"cancelled","":"done"}[action], (action,event)
             assert not manager.jobs and not external
             assert prefs.name in providers.resolve(name).worker.sent[0]["content"]
             if name == key:
