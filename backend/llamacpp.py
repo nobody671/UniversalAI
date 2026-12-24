@@ -170,7 +170,7 @@ class LlamaCpp:
     async def details(self, name):
         item = self.lookup(name)
         return dict(dimensions=item.get("dimensions", {}), context=item.get("context"), architecture=item["architecture"],
-                    capabilities=["Текст · предварительно"], version=self.version)
+                    text=not obstacle(item), images=False, capabilities=["Текст · предварительно"], version=self.version)
 
     def read_log(self, stream):
         # Never retain prompts, keys, filenames or raw diagnostics.

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Roles, roles, Choices, TextRoles, type Routing } from './Roles'
 import { Resources } from './Resources'
 import { Library } from './Library'
 
@@ -7,9 +8,9 @@ type Prefs = {
   model:string; context:number; user:string; name:string; language:string
   tone:string; address:string; detail:string; humor:boolean; instruction:string
 }
-type Metrics = { placement?:string; reused?:boolean; first?:number; speed?:number; tokens?:number; limit?:boolean; skipped?:number; load?:number; gpuLayers?:number }
+type Metrics = { route?:{role:string; reason:string; engine:string; key:string; depth:number; ms:number}; placement?:string; reused?:boolean; first?:number; speed?:number; tokens?:number; limit?:boolean; skipped?:number; load?:number; gpuLayers?:number }
 type Turn = { reason?:string; id:string; question:string; answer:string; model:string; status:string; metrics:Metrics }
-type State = { chats:{id:string; title:string}[]; preferences:Prefs }
+type State = { routing:Routing; chats:{id:string; title:string}[]; preferences:Prefs }
 export type Catalog = {
   engines?:Record<string,string>
   available:boolean
@@ -19,11 +20,13 @@ export type Catalog = {
 }
 type StorageInfo = {path:string; configured:boolean}
 type Details = {context:number|null; capabilities:string[]; version:string}
-type Progress = {reason?:string;status:string; metrics?:Metrics; delta?:string; error?:string}
+type Progress = {model?:string;reason?:string;status:string; metrics?:Metrics; delta?:string; error?:string}
 declare global {
   interface Window {
     chat: {
-      pick(kind:'files'|'folder'):Promise<import('./Library').Snapshot|null>
+      operation(action:string,id:string,chooseFolder?:boolean):Promise<import('./Library').Transfers|null>
+      onDrop(fn:(value:import('./Library').Snapshot|null)=>void):()=>void
+      pick(kind:'files'|'folder',recursive?:boolean):Promise<import('./Library').Snapshot|null>
       storage(action:'info'):Promise<StorageInfo>
       storage(action:'open'|'copy'):Promise<boolean>
       call<T>(action:string, data?:object):Promise<T>
@@ -108,6 +111,14 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
   const errors = useRef(new Map<string,string>())
   const [text, setText] = useState('')
   const [error, setError] = useState('')
+  const [routing,route]=useState<Routing>()
+  const [role,setRole]=useState('')
+  const [candidate,nominate]=useState('')
+  const [override,pick]=useState('')
+  const [parent,transfer]=useState('')
+  const multi=routing?.mode==='multiple'
+  const latest=[...rows].reverse().find(r=>r.status==='done')
+  function resetRoute(){setRole('');pick('');transfer('')}
   const [panel,setPanel] = useState('')
   const [title,setTitle] = useState('')
   const [copied,setCopied] = useState('')
@@ -116,11 +127,13 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
   const input = useRef<HTMLTextAreaElement>(null)
   const current = chats.find(c=>c.id === selected)
   const model = online ? catalog?.models.find(m=>m.name === prefs?.model) : undefined
-  const engineName=model?.engine || 'Ollama'
-  const engine = !online?'Нет связи с ядром':!catalog?'Проверка…':catalog.engines?.[engineName] || 'Недоступен'
-  const residency = !online || !catalog?.available?'Нет данных':!model?'Не выбрана':
+  const actual=job?.turn.metrics.route
+  const canSend=!!prefs && !!routing && online && (!!override || multi || (!!model && !model.blocked))
+  const engineName=actual?.engine || (multi?latest?.metrics.route?.engine:model?.engine) || (multi?'Движок':'Ollama')
+  const engine = !online?'Нет связи с ядром':!catalog?'Проверка…':engineName==='Движок'?'По роли':catalog.engines?.[engineName] || 'Недоступен'
+  const residency = !online || !catalog?.available?'Нет данных':multi && !busy?'По ролям':!model && !busy?'Не выбрана':
     stopping?'Остановка…':busy?(history.at(-1)?.status==='streaming'?'Генерация':'Подготовка…'):
-    model.loaded?'В памяти':'На диске'
+    model?.loaded?'В памяти':'На диске'
   const stats = catalog?.resources
 
   useEffect(() => {
@@ -141,6 +154,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
       if (disposed) return
       setChats(data.chats)
       setPrefs(data.preferences)
+      route(data.routing)
       if (data.chats.length) setSelected(data.chats[0].id)
       void refresh()
     }).catch(()=>setError('Не удалось открыть хранилище'))
@@ -166,7 +180,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
       if (focused.current===active.chat) setError(e.error)
     }
     const turn=active.turn
-    active.turn={...turn,status:e.status,reason:e.reason,answer:turn.answer+(e.delta || ''),metrics:e.metrics || turn.metrics}
+    active.turn={...turn,model:e.model || turn.model,status:e.status,reason:e.reason,answer:turn.answer+(e.delta || ''),metrics:e.metrics || turn.metrics}
     if (focused.current===active.chat) refreshJobs()
   }),[])
   useEffect(()=>{
@@ -175,10 +189,11 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
 
   async function send() {
     const question = text.trim()
-    if (!question || !prefs || !model || model.blocked || !online ||
+    if (!question || !prefs || !canSend ||
         [...jobs.current.values()].some(j=>j.chat===selected)) return
     const id = uuid()
-    const turn:Turn={id,question,answer:'',model:model.label || prefs.model,status:'loading',metrics:{}}
+    const turn:Turn={id,question,answer:'',model:'Выбор исполнителя…',status:'loading',metrics:{}}
+    resetRoute()
     jobs.current.set(id,{chat:selected,turn,stopping:false})
     refreshJobs()
     errors.current.delete(selected)
@@ -186,7 +201,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
     setError('')
     setText('')
     try {
-      await call('send',{chat:selected,id,text:question,preferences:prefs})
+      await call('send',{chat:selected,id,text:question,preferences:prefs,role:role||null,override:override||null,parent:parent||null})
       const [saved,state]=await Promise.all([call<Turn[]>('history',{chat:selected}),call<State>('state')])
       if (!saved.some(r=>r.id===id)) {
         drafts.current.set(selected,question)
@@ -221,6 +236,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
   }
   function open(chat=uuid()) {
     if(chat===focused.current) return
+    resetRoute()
     focused.current=chat
     setSelected(chat)
     setHistory([])
@@ -270,17 +286,18 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
       <nav>{[...running.filter(j=>!chats.some(c=>c.id===j.chat)).map(j=>({id:j.chat,title:j.turn.question.slice(0,42)})),...chats].map(c=><button key={c.id} title={c.title}
         className={selected===c.id?'active':''} onClick={()=>open(c.id)}>{running.some(j=>j.chat===c.id)?"◉ ":""}{c.title}</button>)}</nav>
       <button className="models" disabled={busy || !online || !prefs} onClick={()=>show('Модели')}>◫ Модели</button>
+      <button className="role-button" disabled={!routing || !online} onClick={()=>show('Роли')}>◇ Роли</button>
       <button className="resource-button" disabled={!online} onClick={()=>show('Ресурсы')}>◔ Ресурсы{running.length?' · '+running.length:''}</button>
       <button className="settings" disabled={busy || !prefs} onClick={()=>show('Настройки')}>⚙ Настройки</button>
     </aside>
     <article>
       <header>
-        <select aria-label="Локальная модель" disabled={busy || !catalog?.models.length} value={model?.name || ''}
+        {multi?<button onClick={()=>show('Роли')}>По ролям · {routing.automatic?'авто':roles[routing.manual]}</button>:<select aria-label="Локальная модель" disabled={busy || !catalog?.models.length} value={model?.name || ''}
           title={model && (model.path || (model.verified?'Испытанная сборка · '+model.verified:'Модель не проверена')+' · '+model.digest)}
           onChange={e=>void change('save',{...prefs,model:e.target.value})}>
           {!model && <option value="">{catalog?.models.length?'Выберите модель':'Нет локальной модели'}</option>}
           {catalog?.models.map(m=><option disabled={!!m.blocked} value={m.name} key={m.name}>{m.label ? m.label+' · '+m.path : m.name}</option>)}
-        </select>
+        </select>}
         <small>{prefs?.context} токенов</small>
         <span className="badge">● Локально</span>
       </header>
@@ -292,9 +309,10 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
           <h2>С чего начнём{prefs?.user?', '+prefs.user:''}?</h2>
           <p>{!online?'Ожидание ядра…':!catalog?'Проверяем локальные модели…':
             !catalog.available?'Нет доступных движков. Проверьте установку.':
+            multi?'Выберите роль или оставьте текущие назначения.':
             !model?'Выберите установленную локальную модель.':
             'Диалог останется на этом компьютере.'}</p>
-          {model && <small>{model.quant} · {(model.size/1e9).toFixed(2)} ГБ · {model.verified?
+          {!multi && model && <small>{model.quant} · {(model.size/1e9).toFixed(2)} ГБ · {model.verified?
             'Испытанная сборка · '+model.verified:'Модель не проверена'}</small>}
         </div>}
         {history.map(r=><div className="turn" key={r.id}>
@@ -302,6 +320,13 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
           <small className="byline">✳ {prefs?.name || 'UniversalAI'} · {r.model}</small>
           <div className="answer">{r.answer}</div>
           <div className="meta">
+            {r.metrics.route && <span className="role">{roles[r.metrics.route.role]} · {r.metrics.route.engine} · {r.metrics.route.reason}{r.metrics.route.depth?' · шаг '+(r.metrics.route.depth+1):''}</span>}
+            {r.id===latest?.id && !busy && (r.metrics.route?.depth || 0)<3 &&
+              <button className="handoff" onClick={()=>{
+                transfer(r.id);setRole('review')
+                if(!text.trim())setText('Проверь предыдущий ответ с учётом исходной цели и ограничений.')
+                input.current?.focus()
+              }}>Передать на проверку</button>}
             {labels[r.status] && <span>{labels[r.status]}</span>}
             {r.reason && <span>{r.reason}</span>}
             {r.metrics.placement==='cpu' && r.metrics.load==null && <span>Запрошен CPU</span>}
@@ -317,26 +342,42 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
         </div>)}
       </div>
       {error && <div role="alert">{error}</div>}
-      {model?.blocked && <div role="alert">{model.blocked}</div>}
-      {catalog && prefs?.model && !model && <div role="alert">Выбранная модель недоступна. Проверьте источник или выберите другую модель.</div>}
+      {!multi && model?.blocked && <div role="alert">{model.blocked}</div>}
+      {!multi && catalog && prefs?.model && !model && <div role="alert">Выбранная модель недоступна. Проверьте источник или выберите другую модель.</div>}
+      {!busy && routing && <div className="route-controls">
+        <small>{parent?'Передача · до 3 шагов':'На один запрос'}</small>
+        <select aria-label="Роль запроса" value={role} onChange={e=>setRole(e.target.value)}>
+          {!parent&&<option value="">{routing.automatic?'Авто · роль':roles[routing.manual]+' · основная'}</option>}
+          <TextRoles/>
+        </select>
+        <select aria-label="Разовая модель" value={override} onChange={e=>pick(e.target.value)}>
+          <option value="">{multi?'По назначению':'Общая модель'}</option>
+          <Choices catalog={catalog}/>
+        </select>
+        {parent&&<button onClick={resetRoute}>Отменить передачу</button>}
+      </div>}
       <div className="composer">
         <textarea aria-label="Сообщение" ref={input} value={text} placeholder="Напишите сообщение…" rows={2}
           onChange={e=>{setText(e.target.value);drafts.current.set(selected,e.target.value)}} maxLength={16000}
           onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();void send()}}}/>
         {busy?<button className="stop" disabled={stopping} onClick={cancel}>{stopping?'Остановка…':'■ Стоп'}</button>:
-          <button className="send" disabled={!online || !model || !!model.blocked || !text.trim()} onClick={send}>Отправить ↑</button>}
+          <button className="send" disabled={!canSend || !text.trim()} onClick={send}>Отправить ↑</button>}
       </div>
       <footer>
         {online && stats && <>Свободно RAM {gib(stats.ram)} / {gib(stats.total)} ГиБ · VRAM {stats.gpu==null?'—':
           gib(stats.gpu)+' / '+gib(stats.gpuTotal)+' ГиБ · GPU '+stats.load+'%'}</>}
       </footer>
     </article>
-    <dialog ref={dialog} onClose={()=>setPanel('')}>
+    <dialog ref={dialog} onClose={()=>{setPanel('');nominate('')}}>
       <h2>{panel}</h2>
-      {panel==='Модели' && prefs && <Library catalog={catalog} context={prefs.context} selected={model?.name}
-        choose={name=>void change('save',{...prefs,model:name})}/>}
+      {panel==='Модели' && prefs && <Library assign={name=>{nominate(name);setPanel('Роли')}} catalog={catalog} context={prefs.context} selected={multi?override:model?.name}
+        choose={name=>{
+          if(multi){pick(name);dialog.current?.close()}
+          else void change('save',{...prefs,model:name})
+        }}/>}
+      {panel==='Роли' && routing && <Roles candidate={candidate} initial={routing} catalog={catalog} apply={v=>{route(v);resetRoute();dialog.current?.close()}}/>}
       {panel==='Ресурсы' && <Resources/>}
-      {panel==='Диагностика' && <Diagnostics model={model} context={prefs?.context} health={health}/>}
+      {panel==='Диагностика' && <Diagnostics model={catalog?.models.find(m=>m.name===(actual?.key || override || (multi?latest?.metrics.route?.key:model?.name)))} context={prefs?.context} health={health}/>}
       {panel==='Настройки' && prefs && <form onSubmit={e=>{
         e.preventDefault()
         const values = Object.fromEntries(new FormData(e.currentTarget))

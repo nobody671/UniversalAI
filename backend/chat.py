@@ -11,10 +11,13 @@ from pydantic import Field
 
 from provider import Provider
 from providers import ProviderError, Providers
-from budget import estimate, reserves
+from budget import reserves
+from router import Classifier, Rules, describe, resolve
+from roles import Key, Role, Routing, save_settings, settings
+from tasks import context, link
 from sessions import Pool
 from scheduler import Scheduler
-from storage import Policy, Preferences, Store, Strict, pack
+from storage import Policy, Preferences, Store, Strict
 
 ID = Annotated[str, Field(pattern=r"^[a-f0-9-]{36}$")]
 
@@ -39,10 +42,14 @@ class Send(Chat):
     id: ID
     text: str = Field(min_length=1, max_length=16000)
     preferences: Preferences
+    role: Role | None = None
+    override: Key | None = None
+    parent: ID | None = None
 
 
 class Manager:
-    def __init__(self, store: Store, provider: Provider | Providers):
+    def __init__(self, store: Store, provider: Provider | Providers, classifier: Classifier | None = None):
+        self.classifier = classifier or Rules()
         self.monitor = Monitor()
         self.store = store
         self.provider = provider
@@ -62,12 +69,13 @@ class Manager:
     async def generate(self, req: Send):
         if req.id in self.jobs or any(chat == req.chat for chat, _ in self.jobs.values()):
             raise HTTPException(409)
+        config = settings(self.store)
         stop = asyncio.Event()
         self.jobs[req.id] = (req.chat, stop)
 
         async def events():
             queue = asyncio.Queue()
-            task = asyncio.create_task(self.run(req, queue))
+            task = asyncio.create_task(self.run(req, queue, config))
             signal = asyncio.create_task(stop.wait())
             watcher = asyncio.create_task(supervise(task, signal, queue))
             try:
@@ -97,38 +105,44 @@ class Manager:
 
         return StreamingResponse(events(), media_type="application/x-ndjson")
 
-    async def run(self, req, queue):
+    async def run(self, req, queue, config):
         emit = queue.put_nowait
-        prefs = req.preferences
-        waiting = any(s.task and s.model["name"] == prefs.model for s in self.pool.sessions.values())
-        emit({"status": "queued" if waiting else "loading"})
         answer, status, metrics = "", "error", {}
         error = None
         started = False
         session = None
         try:
             async with asyncio.timeout(240):
-                messages, skipped = pack(prefs, self.store.history(req.chat), req.text)
-                adapter = self.provider.resolve(prefs.model) if isinstance(self.provider, Providers) else self.provider
-                model = next((m for m in await adapter.models() if m["name"] == prefs.model), None)
-                if not model:
-                    raise ProviderError(getattr(adapter, "unavailable", None) or "Локальная модель недоступна. Обновите источник и выбор.")
-                if model.get("blocked"):
-                    raise ProviderError(model["blocked"])
-                if hasattr(adapter, "details"):
-                    model.update(await adapter.details(prefs.model))
-                if model.get("context") and prefs.context > model["context"]:
-                    raise ProviderError("Размер контекста превышает предел модели.")
-                placement = prefs.placement if model.get("external") else "cpu"
-                if getattr(adapter, "dynamic", False):
-                    stats = await self.monitor.sample()
-                    placement = "dynamic" if stats["gpu"] is not None else "cpu"
-                cost = estimate(model, prefs.context, placement)
+                history = self.store.history(req.chat)
+                route, required = link(history, req.parent, req.id)
+                start_route = time.perf_counter()
+                if req.role:
+                    role, why = req.role, "Выбор пользователя"
+                elif req.parent:
+                    role, why = "review", "Передача на проверку"
+                elif config.automatic:
+                    previous = next((r["metrics"].get("route", {}).get("role", "chat")
+                                     for r in reversed(history) if r["status"] == "done"), "chat")
+                    role, why = await self.classifier.classify(req.text, previous)
+                else:
+                    role, why = config.manual, "Ручной режим"
+                decision, adapter, model, placement, cost = await resolve(
+                    self.provider, self.pool, config, req.preferences, role, req.override)
+                prefs = req.preferences.model_copy(update={"model": decision.model})
+                req = req.model_copy(update={"preferences": prefs})
+                messages, skipped, included = context(prefs, history, req.text, role, required)
+                route.update(role=role, key=prefs.model, engine=model.get("engine"),
+                             reason=why + " · " + decision.reason, included=included,
+                             ms=round((time.perf_counter()-start_route)*1000, 2))
+                metrics["route"] = route
+                waiting = any(s.task and s.model["name"] == prefs.model for s in self.pool.sessions.values())
+                emit(dict(status="queued" if waiting else "loading", metrics=metrics.copy(),
+                          model=model.get("label") or prefs.model))
                 session = await self.scheduler.acquire(req, adapter, model, cost, placement, emit)
                 metrics["reused"] = session.state == "active"
                 metrics["placement"] = placement
 
-                self.store.begin(req, model.get("label"))
+                self.store.begin(req, model.get("label"), metrics)
                 started = True
                 metrics["skipped"] = skipped
                 start = time.perf_counter()
@@ -181,7 +195,22 @@ def mount(api, manager):
 
     @api.post("/v1/state")
     async def state():
-        return store.snapshot()
+        return dict(store.snapshot(), routing=settings(store))
+
+    @api.post("/v1/roles")
+    async def configure_roles(req: Routing):
+        try:
+            if req.mode == "multiple":
+                for role, name in req.assignments.items():
+                    await describe(manager.provider, name, role)
+                for name in set(req.allowed) - set(req.assignments.values()):
+                    await describe(manager.provider, name, "chat")
+        except ProviderError as exc:
+            return dict(error=str(exc))
+        except Exception:
+            return dict(error="Модель недоступна. Проверьте движок и назначение.")
+        save_settings(store, req)
+        return dict(routing=req)
 
     @api.post("/v1/models")
     async def models():

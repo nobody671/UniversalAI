@@ -1,5 +1,5 @@
 """Offline estimates. No inference and no filesystem access."""
-from catalog import VERIFIED
+from catalog import RELEASES, VERIFIED
 
 MIB = 2**20
 GIB = 1024 * MIB
@@ -101,7 +101,8 @@ def assess(item: dict, engine: str, version: str | None, stats: dict, context: i
         reasons.append("Связь с проектором не проверена. Его память и изображения не учтены.")
     if item.get("loaded"):
         reasons.append("Модель уже в памяти. Расчёт для новой загрузки может завышать дефицит.")
-    profiles = [c for c in VERIFIED.values() if c["engine"] == engine and c.get("version") == version and version]
+    evidence = {c["sha256"]: c for c in RELEASES.values()} if external else VERIFIED
+    profiles = [c for c in (*VERIFIED.values(), *RELEASES.values()) if c["engine"] == engine and c.get("version") == version and version]
     matches = [c for c in profiles if c["family"] == arch and c["quant"] == quant]
     if not profiles:
         reasons.append("Нет испытаний для этой версии движка." if version else "Версия движка недоступна.")
@@ -109,11 +110,12 @@ def assess(item: dict, engine: str, version: str | None, stats: dict, context: i
         reasons.append("Для этой пары архитектуры и квантизации нет испытаний на данной версии.")
     else:
         reasons.append("Архитектура и квантизация встречались в испытаниях этой версии.")
-    card = None if external else VERIFIED.get(item.get("digest"))
+    card = evidence.get(item.get("sha256" if external else "digest"))
+    identified = (item.get("format") == "GGUF v3" and item.get("parts") == 1 if external else
+                  item.get("capabilities") and item.get("version") == version
+                  and item.get("engine") == engine and item.get("format") == "gguf")
     tested = bool(card and card in matches and card["context"] == context and item.get("context")
-                  and item.get("capabilities") and item.get("version") == version
-                  and item["size"] == card["size"] and item.get("engine") == engine
-                  and item.get("format") == "gguf" and not issues)
+                  and identified and item["size"] == card["size"] and not issues)
     if external:
         reasons.append("Оценка по снимку. Перед загрузкой файл будет проверен повторно.")
     elif card and not tested:

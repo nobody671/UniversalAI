@@ -48,19 +48,48 @@ export const ready = app.whenReady().then(async () => {
   app.on('window-all-closed', () => app.quit())
   const wc = window.webContents
   const allowed = new Set(['state','models','details','history','save','rename','delete','send','cancel',
-    'resources','policy','release','library','refresh','forget','stopScan','recommend','assess'])
-  ipcMain.handle('pick-models', async (event, kind, ...extra) => {
+    'checkFile','transfers','roles','resources','policy','release','library','refresh','forget','stopScan','recommend','assess'])
+  ipcMain.handle('drop-models', (event, paths, ...extra) => {
+    if (event.sender!==wc || event.senderFrame!==wc.mainFrame || event.senderFrame.url!==page ||
+        extra.length || !Array.isArray(paths) || !paths.length || paths.length>32 ||
+        paths.some(p=>typeof p!=='string' || !p.toLowerCase().endsWith('.gguf'))) throw Error('Forbidden')
+    return service.call('register',{paths,folder:false},()=>{})
+  })
+  ipcMain.handle('pick-models', async (event, kind, recursive, ...extra) => {
     if (event.sender !== wc || event.senderFrame !== wc.mainFrame || event.senderFrame.url !== page ||
-        extra.length || !['files','folder'].includes(kind)) throw Error('Forbidden')
+        extra.length || typeof recursive!=='boolean' || !['files','folder'].includes(kind)) throw Error('Forbidden')
     const folder = kind === 'folder'
     const result = await dialog.showOpenDialog(window, folder ? {
-      title: 'Добавить папку и вложенные папки для чтения GGUF', properties: ['openDirectory']
+      title: recursive?'Добавить папку и вложенные папки для чтения GGUF':'Добавить только выбранную папку', properties: ['openDirectory']
     } : {
       title: 'Добавить локальные GGUF', properties: ['openFile','multiSelections'],
       filters: [{name:'GGUF', extensions:['gguf']}]
     })
     if (result.canceled) return null
-    return service.call('register', {paths:result.filePaths,folder}, () => {})
+    return service.call('register', {paths:result.filePaths,folder,recursive}, () => {})
+  })
+  ipcMain.handle('model-operation', async (event, action, id, chooseFolder, ...extra)=>{
+    if(event.sender!==wc || event.senderFrame!==wc.mainFrame || event.senderFrame.url!==page || extra.length ||
+       typeof id!=='string' || typeof chooseFolder!=='boolean' ||
+       !['download','resume','pause','cancel','remove','import','stopImport'].includes(action)) throw Error('Forbidden')
+    let folder:string|undefined
+    if(action==='download' && chooseFolder){
+      const selection=await dialog.showOpenDialog(window,{title:'Куда сохранить модель?',properties:['openDirectory']})
+      if(selection.canceled)return null
+      folder=selection.filePaths[0]
+    }
+    let ticket=''
+    const payload={action,id,folder}
+    if(['download','resume','remove','import'].includes(action)){
+      const preview=await service.call('preview',payload,()=>{}) as {message:string;ticket:string;error?:string}
+      if(preview.error)return preview
+      const ok=action==='remove'?'Удалить':action==='import'?'Импортировать':action==='download'?'Скачать':'Продолжить'
+      const result=await dialog.showMessageBox(window,{type:action==='remove'?'warning':'question',
+        message:preview.message,buttons:['Отмена',ok],defaultId:0,cancelId:0})
+      if(result.response!==1)return null
+      ticket=preview.ticket
+    }
+    return service.call('manage',{request:payload,ticket},()=>{})
   })
   ipcMain.handle('storage', async (event, action, ...extra) => {
     if (event.sender !== wc || event.senderFrame !== wc.mainFrame || event.senderFrame.url !== page ||

@@ -18,13 +18,13 @@ INVALID = w.HANDLE(-1).value
 
 
 @contextmanager
-def lock_source(path: Path):
+def lock_source(path: Path, folder=False):
     # Deny rename of each parent and writes/deletion of the selected file while in use.
     with ExitStack() as stack:
         for directory in [*reversed(path.parents), path]:
             if directory == Path(path.anchor):
                 continue
-            file = directory == path
+            file = directory == path and not folder
             handle = kernel.CreateFileW(str(directory), 0x80000000 if file else 0,
                                         1 if file else 3, None, 3, 0x02200000, None)
             if handle == INVALID:

@@ -46,11 +46,20 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         self.original = fixture(self.file)
         self.folder = Selection(paths=[str(self.root)], folder=True)
 
+    async def test_scope(self):
+        nested = self.root / "sub"
+        nested.mkdir()
+        fixture(nested / "second.gguf")
+        result = await self.library.register(Selection(paths=[str(self.root)], folder=True, recursive=False))
+        self.assertFalse(result["sources"][0]["recursive"])
+        self.assertEqual(len(result["entries"]), 1)
+        self.assertEqual(len((await self.library.register(self.folder))["entries"]), 2)
+
     async def test_persistence_and_duplicates(self):
         await self.library.register(self.folder)
         single = Selection(paths=[str(self.file)], folder=False)
-        await self.library.register(single)
-        await self.library.register(single)
+        self.assertEqual((await self.library.register(single))["added"], 0)
+        self.assertEqual((await self.library.register(single))["added"], 0)
         self.store.db.close()
         self.store = Store(self.path)
         result = Library(self.store).snapshot()

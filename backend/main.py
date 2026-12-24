@@ -23,6 +23,7 @@ from library import Library, mount_library
 from llamacpp import LlamaCpp
 from providers import Providers
 from provider import Ollama
+from management import Management, mount_management
 from storage import Store
 
 HOST = "127.0.0.1"
@@ -50,14 +51,19 @@ def create_api(port: int, token: bytes) -> FastAPI:
         finally:
             watch.cancel()
             await asyncio.gather(watch, return_exceptions=True)
+            await operations.close()
             await manager.pool.close()
             await provider.reset()
             store.db.close()
 
     api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifetime)
     manager = Manager(store, provider)
+    test = bool(os.environ.get("UNIVERSAL_TEST"))
+    operations = Management(library, folder / "tests" / "isolated" if test else folder, manager,
+                            folder / "tests" / "isolated-ollama" if test else None)
+    mount_management(api, operations)
     mount(api, manager)
-    mount_library(api, library, provider, manager.monitor)
+    mount_library(api, library, provider, manager.monitor, manager)
 
     @api.exception_handler(RequestValidationError)
     async def invalid(request, exc):

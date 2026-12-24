@@ -46,7 +46,8 @@ class Ollama:
     managed = False
     expected = None
 
-    def __init__(self):
+    def __init__(self, storage=None):
+        self.storage = storage
         self.process = None
         self.client = None
         self.lock = asyncio.Lock()
@@ -54,6 +55,7 @@ class Ollama:
 
     def spawn(self):
         worker = type(self)()
+        worker.storage = self.storage
         worker.managed = True
         return worker
 
@@ -82,6 +84,8 @@ class Ollama:
             address = f"127.0.0.1:{port}"
             env = {k: os.environ[k] for k in ("SystemRoot", "USERPROFILE", "LOCALAPPDATA",
                    "TEMP", "TMP", "APPDATA", "OLLAMA_MODELS") if k in os.environ}
+            if self.storage:
+                env["OLLAMA_MODELS"] = str(self.storage)
             env.update(OLLAMA_HOST=address, OLLAMA_NO_CLOUD="1", OLLAMA_NUM_PARALLEL="1",
                        OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_KEEP_ALIVE="0", OLLAMA_DEBUG="0")
             self.port = port
@@ -150,7 +154,9 @@ class Ollama:
         arch = metadata.get("general.architecture")
         return dict(context=metadata.get(f"{arch}.context_length"), architecture=arch,
                     dimensions=dimensions(metadata, arch),
-                    capabilities=info.get("capabilities", []), version=self.version)
+                    capabilities=info.get("capabilities", []), version=self.version,
+                    text="completion" in info.get("capabilities", []),
+                    images="vision" in info.get("capabilities", []))
 
     async def stream(self, name, messages, context, placement="gpu"):
         client = await self.connect()

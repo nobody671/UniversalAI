@@ -51,6 +51,15 @@ async function run() {
       throw Error(condition + ' ' + await js('document.body.innerText'))
     }
     if (mode === 'resources') {
+      await wait("document.querySelector('.role-button')?.disabled===false")
+      await js("document.querySelector('.role-button').click()")
+      await wait("!!document.querySelector('.roles select')")
+      await js("const config=document.querySelector('[name=configuration]');config.value='multiple';config.dispatchEvent(new Event('change',{bubbles:true}))")
+      await wait("!!document.querySelector('.roles [name=review]')")
+      await js("config.value='single';config.dispatchEvent(new Event('change',{bubbles:true}))")
+      await js("document.querySelector('.roles .send').click()")
+      await wait("!document.querySelector('dialog').open")
+      assert.equal(await js("window.chat.call('roles',{manual:'admin'}).then(()=>true,()=>false)"),false)
       await js("document.querySelector('.resource-button').click()")
       await wait("!!document.querySelector('.resources select')")
       for (const mode of ['manual','auto']) {
@@ -66,13 +75,21 @@ async function run() {
       const path = require('node:path')
       const file = path.join(process.env.LOCALAPPDATA,'UniversalAI/tests/models/qwen2.5-0.5b-instruct-q4_k_m.gguf')
       mock.method(require('electron').dialog,'showOpenDialog',async()=>({canceled:false,filePaths:[file]}))
-      await wait("document.querySelector('.models')?.disabled === false")
+      await wait("document.querySelector('.models')?.disabled === false && !document.querySelector('.indicators').innerText.includes('Проверка…')",30)
       await js("document.querySelector('.models').click()")
-      await wait("document.querySelector('.library > button')?.disabled === false")
-      await js("document.querySelector('.library > button').click()")
-      await wait("document.querySelector('.direct button') && !document.querySelector('.library > button').disabled")
+      await wait("document.querySelector('.pick-files')?.disabled === false")
+      await js("document.querySelector('.pick-files').click()")
+      await wait("document.querySelector('.direct button') && !document.querySelector('.pick-files').disabled")
       mock.restoreAll()
-      if (await js("document.querySelector('.direct button').disabled")) await js("document.querySelector('dialog').close()")
+      if (mode === 'direct') {
+        await js("document.querySelectorAll('.library .tabs button')[1].click()")
+        await wait("!!document.querySelector('.library .card .use')")
+        assert.ok(await js("document.querySelector('.library .card').innerText.includes('Есть испытание для задачи')"))
+        if (await js("document.querySelector('.library .card .use').disabled")) {
+          assert.equal(await js("document.querySelector('.library .card .use').innerText"), 'Выбрана')
+          await js("document.querySelector('dialog').close()")
+        } else await js("document.querySelector('.library .card .use').click()")
+      } else if (await js("document.querySelector('.direct button').disabled")) await js("document.querySelector('dialog').close()")
       else await js("document.querySelector('.direct button').click()")
       await wait("!document.querySelector('dialog').open && document.querySelector('header select').value.startsWith('@llamacpp:')")
       await js("document.querySelector('.new').click()")
@@ -87,6 +104,14 @@ async function run() {
       await wait("document.querySelector('.meta')?.innerText.includes('GPU')", 60)
       assert.ok(await js("document.querySelector('.answer').innerText.length > 0"))
       assert.ok(await js("document.querySelector('.byline').innerText.includes('llama.cpp')"))
+      if (mode === 'direct') {
+        await wait("!!document.querySelector('.handoff')")
+        await js("document.querySelector('.handoff').click()")
+        await wait("document.querySelector('.composer .send')?.disabled===false")
+        await js("document.querySelector('.composer .send').click()")
+        await wait("document.querySelectorAll('.meta .role')[1]?.textContent.includes('Проверка')",30)
+        await wait("document.querySelectorAll('.meta')[1]?.textContent.includes('ток/с')",60)
+      }
       if (mode === 'dual') {
         const send = async text => {
           await js(`(() => {
@@ -150,8 +175,8 @@ async function run() {
         mock.method(require('electron').dialog,'showOpenDialog',async()=>({canceled:false,filePaths:[root]}))
         try {
           assert.equal(await js("window.chat.call('register',{paths:[]}).then(()=>true,()=>false)"),false)
-          await wait("document.querySelectorAll('.library > button')[1]?.disabled === false")
-          await js("document.querySelectorAll('.library > button')[1].click()")
+          await wait("document.querySelector('.pick-folder')?.disabled === false")
+          await js("document.querySelector('.pick-folder').click()")
           await wait("document.querySelector('.file')?.innerText.includes('fixture')")
           await wait("document.querySelector('.file .compat')?.dataset.result === 'unknown'")
           await js("document.querySelector('.file summary').click()")
@@ -159,6 +184,27 @@ async function run() {
           await js("window.confirm=()=>true; document.querySelector('.source button:last-child').click()")
           await wait("!document.querySelector('.file')")
           assert.deepEqual(fs.readFileSync(file),bytes)
+          const client=window.webContents.debugger
+          client.attach()
+          try {
+            const point=await js("(()=>{const e=document.querySelector('.add-model');e.scrollIntoView();const b=e.getBoundingClientRect();return {x:Math.round(b.left+30),y:Math.round(b.top+30)}})()")
+            for(const type of ['dragEnter','dragOver','drop'])
+              await client.sendCommand('Input.dispatchDragEvent',{type,...point,data:{items:[],files:[file],dragOperationsMask:1}})
+            await wait("document.querySelector('.file')?.innerText.includes('fixture')")
+            await js("document.querySelector('.file button').click()")
+            await wait("document.querySelector('.file').innerText.includes('Файл доступен')")
+            await js("document.querySelector('.source button:last-child').click()")
+            await wait("!document.querySelector('.file')")
+          } finally {client.detach()}
+          assert.deepEqual(fs.readFileSync(file),bytes)
+          assert.equal(await js("window.chat.call('manage',{action:'download'}).then(()=>true,()=>false)"),false)
+          const decline=mock.method(require('electron').dialog,'showMessageBox',async()=>({response:0}))
+          await js("document.querySelectorAll('.tabs button')[2].click()")
+          await wait("!!document.querySelector('.library .card .send')")
+          await js("document.querySelector('.library .card .send').click()")
+          await delay(350)
+          assert.equal(decline.mock.calls.length,1)
+          assert.equal(await js("window.chat.call('transfers').then(x=>x.rows.length)"),0)
         } finally {
           mock.restoreAll()
           fs.unlinkSync(file)
@@ -170,9 +216,9 @@ async function run() {
         const estimate = await js("document.querySelector('.compat').innerText")
         assert.ok(estimate.includes('KV-кэш') && estimate.includes('4096'))
         console.log('ESTIMATE', estimate.replaceAll('\n',' | '))
-        await js("document.querySelectorAll('.tabs button')[1].click()")
+        await js("document.querySelectorAll('.tabs button')[2].click()")
         await wait("document.querySelector('.library .card')?.innerText.includes('Apache')")
-        await js("document.querySelector('.tabs button').click()")
+        await js("document.querySelectorAll('.tabs button')[1].click()")
         await wait("document.querySelector('.library .card')?.innerText.includes('qwen3:4b')")
       }
       await js("document.querySelector('dialog').close()")

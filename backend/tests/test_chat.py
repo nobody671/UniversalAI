@@ -14,7 +14,7 @@ from storage import Store, Preferences, pack
 
 class Fake:
     async def models(self):
-        return [{"name": "fixture", "size": 1}]
+        return [{"name": "fixture", "size": 1, "text": True}]
 
     async def stream(self, name, messages, context, placement):
         yield {"delta": "ответ"}

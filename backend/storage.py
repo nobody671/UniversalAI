@@ -60,9 +60,9 @@ class Preferences(Strict):
                 f"{'Умеренный юмор' if self.humor else 'Без юмора'}. {self.instruction}")
 
 
-def pack(prefs, history, text):
+def pack(prefs, history, text, instruction=""):
     # Conservative UTF-8 byte budget, with space for chat template and response.
-    system = prefs.prompt()
+    system = prefs.prompt() + ("\n" + instruction if instruction else "")
     remaining = prefs.context - min(2048, prefs.context // 2) - 128
     remaining -= len(system.encode()) + len(text.encode())
     if remaining < 0:
@@ -168,14 +168,14 @@ class Store:
             else:
                 self.db.execute("DELETE FROM conversations WHERE id=?", (chat,))
 
-    def begin(self, req, label=None):
+    def begin(self, req, label=None, metrics=None):
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO conversations(id,title) VALUES(?,?)",
                             (req.chat, req.text[:42]))
             self.db.execute("UPDATE conversations SET updated=CURRENT_TIMESTAMP WHERE id=?", (req.chat,))
             self.db.execute("""INSERT INTO turns(id,chat,question,model,answer,status,metrics)
-                                VALUES(?,?,?,?,'','running','{}')""",
-                            (req.id, req.chat, req.text, label or req.preferences.model))
+                                VALUES(?,?,?,?,'','running',?)""",
+                            (req.id, req.chat, req.text, label or req.preferences.model, json.dumps(metrics or {})))
 
     def finish(self, uid, answer, status, metrics):
         with self.db:

@@ -112,6 +112,26 @@ dialog:has(.resources) { width:660px; max-height:90vh }
 .resources [role=status],.allocation>div { color:var(--mint); font-size:13px }
 .allocation>div { display:flex; align-items:center; justify-content:space-between; margin-top:6px }
 .allocation button { margin:0; padding:6px 12px }
-.resource-button { background:transparent; text-align:left }
+.resource-button,.role-button { background:transparent; text-align:left }
 aside { overflow-y:auto }
 nav { min-height:46px }
+
+dialog:has(.roles) { width:610px; max-height:88vh }
+.roles label { display:block; margin-bottom:10px }
+.roles h3 { font-size:16px; margin-bottom:4px }
+.roles select { min-width:0 }
+.route-controls { display:flex; gap:8px; padding:8px 5% 0; align-items:center; flex-wrap:wrap }
+.route-controls select { min-width:0; max-width:42%; padding:6px; font-size:13px }
+.route-controls small,.meta .role { color:var(--mint) }
+.route-controls button { font-size:12px; padding:5px }
+
+.add-model { border:1px dashed #488e91; border-radius:14px; padding:16px; background:#102b33 }
+.add-model strong { color:var(--mint); font-size:17px }
+.add-model:focus-within,.add-model.drag { background:#173f45; border-color:var(--mint) }
+.library .model-search { display:block; margin:18px 0 12px }
+.library .tabs button { padding-inline:6px; white-space:nowrap }
+
+.library input[type=checkbox] { width:auto; accent-color:var(--mint) }
+
+.library progress { width:100%; margin-top:12px; accent-color:var(--mint) }
+.library .card code { overflow-wrap:anywhere }

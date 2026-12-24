@@ -1,6 +1,7 @@
 """User-selected GGUF references. The only writes are SQLite snapshots."""
 import asyncio
 import json
+import hashlib
 import os
 import re
 import stat
@@ -13,7 +14,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import Field
 
-from catalog import VERIFIED, recommend
+from catalog import RELEASES, VERIFIED
 from hardware import Monitor
 from compatibility import assess
 from gguf import Cancelled, InvalidGGUF, inspect_header
@@ -23,6 +24,7 @@ from storage import Strict
 class Selection(Strict):
     paths: list[str] = Field(min_length=1, max_length=32)
     folder: bool
+    recursive: bool = True
 
 
 class Reference(Strict):
@@ -30,7 +32,7 @@ class Reference(Strict):
 
 
 class Criteria(Strict):
-    task: Literal["chat", "code", "vision"]
+    task: Literal["chat", "coding", "review", "vision"]
     context: int = Field(ge=1024, le=16384)
 
 
@@ -102,7 +104,7 @@ def check_path(path: Path, folder: bool):
 def scan(selection: Selection, stop: Event):
     result = []
     visited = 0
-    for raw in dict.fromkeys(selection.paths):
+    for raw in {os.path.normcase(str(Path(p))): p for p in selection.paths}.values():
         root = Path(raw)
         check_path(root, selection.folder)
         files, skipped, warnings = [], 0, []
@@ -122,12 +124,20 @@ def scan(selection: Selection, stop: Event):
                             if visited > 10000:
                                 raise OverflowError
                             sub = item.is_dir(follow_symlinks=False)
-                            if sub or item.name.lower().endswith(".gguf"):
+                            if (sub and selection.recursive) or (not sub and item.name.lower().endswith(".gguf")):
                                 stack.append((Path(item.path), sub))
                 else:
                     if len(files) >= 500:
                         raise OverflowError
                     metadata = inspect_header(path, stop)
+                    if any(c["size"] == metadata["size"] for c in RELEASES.values()):
+                        digest = hashlib.sha256()
+                        with path.open("rb") as src:
+                            while chunk := src.read(1024**2):
+                                if stop.is_set():
+                                    raise Cancelled
+                                digest.update(chunk)
+                        metadata["sha256"] = digest.hexdigest()
                     files.append(dict(path=str(path), **metadata))
             except (OSError, ValueError) as exc:
                 if path == root:
@@ -136,7 +146,7 @@ def scan(selection: Selection, stop: Event):
                 if len(warnings) < 5:
                     reason = str(exc) if isinstance(exc, InvalidGGUF) else "Недоступно или не поддерживается."
                     warnings.append(f"{path.name} — {reason}")
-        result.append((root, dict(files=files, skipped=skipped, warnings=warnings)))
+        result.append((root, dict(files=files, recursive=selection.recursive, skipped=skipped, warnings=warnings)))
     return result
 
 
@@ -150,7 +160,7 @@ class Library:
         for row in self.db.execute("SELECT * FROM library_sources ORDER BY rowid"):
             data = json.loads(row["snapshot"])
             sources.append(dict(id=row["id"], path=row["path"], folder=bool(row["folder"]),
-                                warnings=data.get("warnings", []),
+                                recursive=data.get("recursive", True), warnings=data.get("warnings", []),
                                 checked=row["checked"], skipped=data["skipped"], count=len(data["files"])))
             for item in data["files"]:
                 key = os.path.normcase(item["path"])
@@ -158,7 +168,8 @@ class Library:
                     entries[key] = dict(item, checked=row["checked"])
         describe_groups(entries.values())
         return dict(sources=sources, entries=list(entries.values()),
-                    verified=[dict(digest=k, **v) for k, v in VERIFIED.items()])
+                    verified=[dict(digest=k, **v) for k, v in VERIFIED.items()],
+                    releases=[dict(id=k, **v) for k, v in RELEASES.items()])
 
     async def register(self, selection: Selection):
         if self.stop is not None:
@@ -169,6 +180,7 @@ class Library:
             if stop.is_set():
                 raise Cancelled
             changed = 0
+            existing = {os.path.normcase(item["path"]) for item in self.snapshot()["entries"]}
             with self.db:
                 for root, data in rows:
                     prior = self.db.execute("SELECT snapshot FROM library_sources WHERE location=?",
@@ -182,7 +194,9 @@ class Library:
                         ON CONFLICT(location) DO UPDATE SET snapshot=excluded.snapshot, folder=excluded.folder,
                         checked=excluded.checked""", (uuid4().hex, os.path.normcase(str(root)),
                         str(root), selection.folder, json.dumps(data), datetime.now(timezone.utc).isoformat()))
-            return dict(self.snapshot(), changed=changed)
+            snapshot = self.snapshot()
+            added = sum(os.path.normcase(item["path"]) not in existing for item in snapshot["entries"])
+            return dict(snapshot, changed=changed, added=added)
         except Cancelled:
             return dict(error="Чтение отменено. Библиотека не изменилась.")
         except OverflowError:
@@ -196,12 +210,25 @@ class Library:
             self.stop = None
 
 
-def mount_library(api, library, provider, monitor=None):
+def mount_library(api, library, provider, monitor=None, manager=None):
     monitor = monitor or Monitor()
 
     @api.post("/v1/library")
     async def listing():
-        return library.snapshot()
+        from roles import settings
+        from llamacpp import file_key
+        from budget import estimate
+        config = settings(manager.store)
+        data = library.snapshot()
+        for card in data["verified"] + data["releases"]:
+            card["gpuEstimate"] = estimate(card,card["context"],"gpu").gpu
+            card["cpuEstimate"] = estimate(card,card["context"],"cpu").ram
+        for item in data["entries"]:
+            key = file_key(item)
+            item["key"] = key
+            item["roles"] = [role for role, name in config.assignments.items() if name == key]
+            item["enabled"] = key in config.allowed
+        return data
 
     @api.post("/v1/assess")
     async def assessment(req: Analysis):
@@ -217,12 +244,21 @@ def mount_library(api, library, provider, monitor=None):
                 pass  # The tag alone cannot supply cache geometry.
         stats = await monitor.sample()
         files = library.snapshot()["entries"]
-        return dict(models={m["name"]: assess(m, m["engine"], m.get("version"), stats, req.context)
-                            for m in models if not m.get("external")},
-                    files={m["path"]: assess(m, provider.files.engine, provider.files.version, stats, req.context)
-                           for m in files})
+        from recommendations import admission
+        from router import placement_for
+        prefs = manager.store.snapshot()["preferences"]
+        reports = dict(models={}, files={})
+        for model in models:
+            external = model.get("external")
+            item = next((f for f in files if f["path"] == model.get("path")), model) if external else model
+            report = assess(item, model["engine"], model.get("version"), stats, req.context)
+            if report["status"] != "blocked":
+                placement = placement_for(provider.resolve(model["name"]), model, prefs, stats)
+                report["budget"] = admission(item | {"name":model["name"]}, placement, req.context, stats, manager.pool)
+            reports["files" if external else "models"][model.get("path") or model["name"]] = report
+        return reports
 
-    # Only Electron main can submit paths, from the native picker.
+    # Only Electron main can submit paths, from a native selection or a trusted file drop.
     api.post("/v1/register")(library.register)
 
     @api.post("/v1/refresh")
@@ -230,7 +266,8 @@ def mount_library(api, library, provider, monitor=None):
         source = library.db.execute("SELECT * FROM library_sources WHERE id=?", (req.id,)).fetchone()
         if not source:
             raise HTTPException(404)
-        return await library.register(Selection(paths=[source["path"]], folder=bool(source["folder"])))
+        return await library.register(Selection(paths=[source["path"]], folder=bool(source["folder"]),
+                                                recursive=json.loads(source["snapshot"]).get("recursive", True)))
 
     @api.post("/v1/forget")
     async def forget(req: Reference):
@@ -249,13 +286,12 @@ def mount_library(api, library, provider, monitor=None):
     async def suggest(req: Criteria):
         models = await provider.models()
         stats = await monitor.sample()
-        result = recommend(models, stats, req.task, req.context)
-        if "name" in result:
-            model = next(m for m in models if m["name"] == result["name"])
-            model.update(await provider.details(model["name"]))
-            report = assess(model, model["engine"], model.get("version"), stats, req.context)
-            if report["status"] not in ("likely", "tested"):
-                return {"reason": report["reasons"][0]}
-            if report["memory"]["placement"] != "GPU":
-                return {"reason": " ".join(report["memory"]["advice"])}
-        return result
+        from recommendations import rank
+        from roles import settings
+        config = settings(manager.store)
+        assigned = config.assignments.get(req.task) if config.mode == "multiple" else manager.store.snapshot()["preferences"].model
+        for model in models:
+            model["loaded"] = any(s.model["name"] == model["name"] and s.context == req.context
+                                  and s.state in ("idle","active") for s in manager.pool.sessions.values())
+        return rank(models, library.snapshot()["entries"], req.task, req.context,
+                    stats, manager.pool.policy, manager.pool.total(), assigned)
