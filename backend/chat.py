@@ -66,6 +66,7 @@ class Manager:
         self.scheduler = Scheduler(self.pool)
         self.jobs = {}
         self.temporary = {}
+        self.lab = None
 
     def transcript(self, req, create=False):
         if req.temporary:
@@ -91,6 +92,8 @@ class Manager:
     def forget_temporary(self, req):
         if not req.temporary or any(chat == req.chat for chat,_ in self.jobs.values()):
             raise HTTPException(409)
+        if self.lab and req.chat in self.temporary:
+            self.lab.forget(req.chat)
         session = self.temporary.pop(req.chat,None)
         if session:
             session.db.close()
@@ -186,7 +189,8 @@ class Manager:
                     self.provider, self.pool, config, req.preferences, role, req.override)
                 prefs = req.preferences.model_copy(update={"model": decision.model})
                 req = req.model_copy(update={"preferences": prefs})
-                messages, skipped, included = context(prefs, history, req.text, role, required)
+                question = self.lab.context(req) if self.lab else req.text
+                messages, skipped, included = context(prefs, history, question, role, required)
                 route.update(role=role, key=prefs.model, engine=model.get("engine"),
                              reason=why + " · " + decision.reason, included=included,
                              ms=round((time.perf_counter()-start_route)*1000, 2))
@@ -195,6 +199,11 @@ class Manager:
                 emit(dict(status="queued" if waiting else "loading", metrics=metrics.copy(),
                           model=model.get("label") or prefs.model))
                 session = await self.scheduler.acquire(req, adapter, model, cost, placement, emit)
+                if self.lab:
+                    current = self.lab.context(req)
+                    if current != question:
+                        messages, skipped, included = context(prefs, history, current, role, required)
+                        route["included"] = included
                 metrics["reused"] = session.state == "active"
                 metrics["placement"] = placement
 
@@ -263,7 +272,7 @@ def mount(api, manager):
     @api.post("/v1/state")
     async def state():
         projects = [dict(p) for p in store.db.execute("SELECT id,title FROM projects WHERE id!='' ORDER BY title")] if store.v3 else []
-        return dict(store.snapshot(), routing=settings(store),projects=projects,memory=store.v3)
+        return dict(store.snapshot(), taskLab=bool(manager.lab), routing=settings(store),projects=projects,memory=store.v3)
 
     @api.post("/v1/roles")
     async def configure_roles(req: Routing):
@@ -352,6 +361,8 @@ def mount(api, manager):
         if any(active == chat for active, _ in manager.jobs.values()):
             raise HTTPException(409)
         store.edit(chat, title)
+        if manager.lab and title is None:
+            manager.lab.forget(chat)
 
     @api.post("/v1/rename")
     async def rename(req: Rename):

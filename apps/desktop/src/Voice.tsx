@@ -1,5 +1,5 @@
 import {useEffect,useImperativeHandle,useRef,useState,type Ref} from 'react'
-import {Capture,Speaker} from './audio'
+import {Capture,Speaker,isTaskStop} from './audio'
 import {createPortal} from 'react-dom'
 
 const defaults={mic:'',sink:'',stt:'',tts:'',voice:'',key:'F8',language:'ru',
@@ -12,10 +12,10 @@ export type Control={
   stop():void
   event(id:string,status:string,delta?:string):void
 }
-type Props={ref:Ref<Control>;online:boolean;draft:(value:string,auto:boolean)=>void
+type Props={captureStop?:()=>undefined|(()=>void);ref:Ref<Control>;online:boolean;draft:(value:string,auto:boolean)=>void
   hide:(id:string)=>void}
 
-export function Voice({ref,online,draft,hide}:Props){
+export function Voice({ref,online,draft,hide,captureStop}:Props){
   const [prefs,set]=useState(defaults)
   const [options,available]=useState<Options>({stt:{},tts:{}})
   const [devices,list]=useState<MediaDeviceInfo[]>([])
@@ -27,6 +27,9 @@ export function Voice({ref,online,draft,hide}:Props){
   const timer=useRef(0)
   const speaker=useRef<Speaker|null>(null)
   const task=useRef('')
+  const captureAction=useRef(captureStop)
+  captureAction.current=captureStop
+  const stopTarget=useRef<undefined|(()=>void)>(undefined)
   const deliver=useRef(draft)
   deliver.current=draft
   const canRecord=online && ready && !prefs.mute && !!options.stt[prefs.stt]?.length
@@ -104,6 +107,11 @@ export function Voice({ref,online,draft,hide}:Props){
       if(id!==task.current)return
       task.current=''
       status(result.error||'')
+      if(result.text && stopTarget.current && isTaskStop(result.text)){
+        stopTarget.current()
+        status('Запрошена остановка задачи')
+        return
+      }
       if(result.text)deliver.current(result.text,prefs.auto)
     }catch{
       if(task.current===id){task.current='';status('Распознавание прервано')}
@@ -112,6 +120,7 @@ export function Voice({ref,online,draft,hide}:Props){
   function start(){
     if(!canRecord || capture.current || task.current)return
     stop()
+    stopTarget.current=captureAction.current?.()
     const c=capture.current=new Capture()
     status('Подключаю…')
     const fail=()=>{

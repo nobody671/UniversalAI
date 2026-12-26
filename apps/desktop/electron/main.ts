@@ -7,7 +7,7 @@ import { mountApprovals } from './approvals'
 const page = origin + '/index.html'
 const testProfile = process.env.UNIVERSAL_TEST
 app.setPath('userData', join(process.env.LOCALAPPDATA!, 'UniversalAI',
-  testProfile && /^trial-[a-f0-9]{32}$/.test(testProfile)
+  testProfile === 'executor' ? 'tests/executor/profile' : testProfile && /^trial-[a-f0-9]{32}$/.test(testProfile)
     ? 'tests/multimodel/' + testProfile + '/profile' : testProfile ? 'tests/profile' : 'profile'))
 if (!app.requestSingleInstanceLock()) app.exit(0)
 app.commandLine.appendSwitch('disable-background-networking')
@@ -67,6 +67,7 @@ export const ready = app.whenReady().then(async () => {
   window.on('blur',()=>{armedUntil=0})
   const allowed = new Set(['voices','speech','stopSpeech','state','models','details','history','save','rename','delete','send','cancel',
     'endTemporary','memory','checkFile','transfers','roles','resources','policy','release','library','refresh','forget','stopScan','recommend','assess'])
+  if(testProfile==='executor') allowed.add('taskLab')
   ipcMain.handle('drop-models', (event, paths, ...extra) => {
     if (event.sender!==wc || event.senderFrame!==wc.mainFrame || event.senderFrame.url!==page ||
         extra.length || !Array.isArray(paths) || !paths.length || paths.length>32 ||
@@ -137,6 +138,21 @@ export const ready = app.whenReady().then(async () => {
     if (event.sender !== wc || event.senderFrame !== wc.mainFrame || event.senderFrame.url !== page ||
         !allowed.has(action) || !payload || typeof payload !== 'object' || Array.isArray(payload))
       throw Error('Forbidden')
+    if(action==='taskLab'){
+      if('ticket' in payload || !['start','state','resume','pause','cancel','dismiss','confirm'].includes(payload.action))
+        throw Error('Forbidden')
+      if(payload.action==='confirm')return (async()=>{
+        const request={...payload,action:'state'}
+        const preview=await service.call('taskPreview',request,()=>{}) as {ticket:string;step:number}
+        const result=await dialog.showMessageBox(window,{type:'question',title:'Изолированный тест',
+          message:'Шаг '+preview.step+' из 3 · увеличить тестовый счётчик в памяти?',
+          detail:'Задача '+String(payload.key).slice(0,8)+' · без изменений файлов',
+          buttons:['Отказать','Разрешить один раз'],defaultId:0,cancelId:0})
+        const value=await service.call('taskLab',{...request,ticket:preview.ticket,
+          action:result.response===1?'approve':'deny'},()=>{})
+        return {ok:true,value}
+      })().catch(()=>({ok:false}))
+    }
     return service.call(action, payload, data => {
       if (!wc.isDestroyed() && wc.getURL() === page) wc.send('progress', payload.id, data)
     }).then(value => ({ok:true, value}), () => ({ok:false}))

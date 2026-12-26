@@ -39,7 +39,9 @@ class Health(BaseModel):
 def create_api(port: int, token: bytes) -> FastAPI:
     folder = Path(os.environ["LOCALAPPDATA"]) / "UniversalAI"
     profile = os.environ.get("UNIVERSAL_TEST", "")
-    if re.fullmatch(r"trial-[a-f0-9]{32}", profile):
+    if profile == "executor":
+        filename = f"tests/executor/{secrets.token_hex(16)}/chat.db"
+    elif re.fullmatch(r"trial-[a-f0-9]{32}", profile):
         filename = f"tests/multimodel/{profile}/chat.db"
     else:
         # Never route a misspelled test profile to the user's database.
@@ -57,6 +59,8 @@ def create_api(port: int, token: bytes) -> FastAPI:
         finally:
             watch.cancel()
             await asyncio.gather(watch, return_exceptions=True)
+            if manager.lab:
+                await manager.lab.close()
             await operations.close()
             await manager.pool.close()
             await provider.reset()
@@ -70,9 +74,12 @@ def create_api(port: int, token: bytes) -> FastAPI:
     operations = Management(library, folder / "tests" / "isolated" if test else folder, manager,
                             folder / "tests" / "isolated-ollama" if test else None)
     mount_management(api, operations)
+    if profile == "executor":
+        from task_lab import mount_lab
+        mount_lab(api, manager, (folder / filename).parent)
     mount(api, manager)
     mount_voice(api, manager.pool)
-    mount_permissions(api, manager.gate)
+    mount_permissions(api, manager.gate, manager.lab)
     mount_library(api, library, provider, manager.monitor, manager)
 
     @api.exception_handler(RequestValidationError)

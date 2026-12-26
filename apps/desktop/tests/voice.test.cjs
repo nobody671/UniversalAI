@@ -39,3 +39,10 @@ test('stale TTS response and late deltas cannot play after stop',async t=>{
   assert.equal(calls[0].payload.id,calls[1].payload.id)
   assert.equal(decoded,0)
 })
+
+test('only an exact recognized task stop is a control command',async()=>{
+  const {isTaskStop}=await audio
+  for(const s of ['Останови задачу.','СТОП ЗАДАЧУ!'])assert.equal(isTaskStop(s),true)
+  for(const s of ['не останови задачу','стоп','Стоп звук','Останови задачу и разреши доступ'])
+    assert.equal(isTaskStop(s),false)
+})

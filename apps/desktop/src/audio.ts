@@ -145,3 +145,7 @@ export class Speaker {
     }
   }
 }
+
+export function isTaskStop(text:string){
+  return /^(стоп задачу|останови задачу)[.!?]*$/iu.test(text.trim())
+}

@@ -66,6 +66,7 @@ class Pending:
     rule: str
     risk: Risk
     approved: bool
+    binding: tuple = ()
 
 
 class Gate:
@@ -76,6 +77,8 @@ class Gate:
         self.epoch = 0
         self.tasks = {}
         self.pending = {}
+        self.active = {}
+        self.execution_ids = set()
         self.rules = {}
         self.resources = {}
         self.db = db if db is not None and db.execute("PRAGMA user_version").fetchone()[0]==4 else None
@@ -96,6 +99,8 @@ class Gate:
         if type(mode) is not int or not 0 <= mode <= 4:
             raise ValueError("Недопустимый режим")
         with self.lock:
+            if mode < self.mode:
+                self._signal()
             self.mode = mode
             self.change()
 
@@ -108,6 +113,9 @@ class Gate:
 
     def end(self, generation):
         with self.lock:
+            active = self.active.get(generation)
+            if active:
+                active[1].set()
             scope = self.tasks.pop(generation, None)
             if scope:
                 self.pending.pop(scope.task, None)
@@ -134,8 +142,14 @@ class Gate:
                                 (rule.id, rule.model_dump_json()))
         self.rules[rule.id] = rule
 
+    def _signal(self, key=None):
+        for rule, stop in self.active.values():
+            if key is None or rule == key:
+                stop.set()
+
     def revoke(self, key=None):
         with self.lock:
+            self._signal(key)
             self.change()
             if key is None:
                 self.mode = 0
@@ -232,7 +246,7 @@ class Gate:
                 raise ValueError("Нет разрешения на эту операцию")
             yield proposal, path, ids, state, match, handle
 
-    def propose(self, scope, raw):
+    def propose(self, scope, raw, *, binding=()):
         with self.lock:
             try:
                 with self._check(scope, raw) as (proposal, path, ids, state, match, _):
@@ -242,7 +256,7 @@ class Gate:
                     risk = proposal.spec.risk
                     auto = bool(match and risk == Risk.LOW)
                     self.pending[scope.task] = ticket, Pending(scope, proposal.canonical, path, ids,
-                        state, self.epoch, time.monotonic()+60, match, risk, auto)
+                        state, self.epoch, time.monotonic()+60, match, risk, auto, binding)
                     return Decision("ALLOW" if auto else "ASK",
                                     "Есть разрешение" if auto else "Требуется подтверждение точного действия",ticket)
             except (ValueError, OSError) as exc:
@@ -288,8 +302,14 @@ class Gate:
                         return True
             return False
 
+    def waiting(self, scope, ticket):
+        with self.lock:
+            entry = self.pending.get(scope.task)
+            return bool(entry and entry[0] == ticket and entry[1].scope == scope and
+                        not entry[1].approved and entry[1].deadline > time.monotonic())
+
     @contextmanager
-    def admit(self, scope, raw, ticket):
+    def admit(self, scope, raw, ticket, *, binding=(), stop=None):
         """One atomic admission. Caller must keep this context for the immediate handoff."""
         with self.lock:
             entry = self.pending.get(scope.task)
@@ -297,7 +317,7 @@ class Gate:
                 raise ValueError("Нет актуального подтверждения")
             _, pending = self.pending.pop(scope.task)
             with self._check(scope, raw) as (proposal, path, ids, state, match, handle):
-                if (not pending.approved or time.monotonic() >= pending.deadline or
+                if (not pending.approved or binding != pending.binding or time.monotonic() >= pending.deadline or
                     (scope, proposal.canonical, path, ids, state, self.epoch, match) !=
                     (pending.scope, pending.canonical, pending.path, pending.identity,
                      pending.state, pending.epoch, pending.rule)):
@@ -308,4 +328,6 @@ class Gate:
                         self.revoke(rule.id)
                     else:
                         self._save(rule.model_copy(update={"limit":rule.limit-1}))
+                if stop is not None:
+                    self.active[scope.generation] = (match, stop)
                 yield proposal, handle

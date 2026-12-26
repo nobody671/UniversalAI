@@ -1,3 +1,4 @@
+import {TaskPanel, type TaskHandle} from './TaskPanel'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Roles, roles, Choices, TextRoles, type Routing } from './Roles'
 import { Resources } from './Resources'
@@ -13,7 +14,7 @@ type Prefs = {
 }
 type Metrics = {memoryCount?:number;task?:string; route?:{role:string; reason:string; engine:string; key:string; depth:number; ms:number}; placement?:string; reused?:boolean; first?:number; speed?:number; tokens?:number; limit?:boolean; skipped?:number; load?:number; gpuLayers?:number }
 type Turn = { used?:Record<string,string>[]; reason?:string; id:string; question:string; answer:string; model:string; status:string; metrics:Metrics }
-type State = { projects:Project[];memory:boolean; routing:Routing; chats:{id:string; title:string;project?:string}[]; preferences:Prefs }
+type State = { taskLab?:boolean; projects:Project[];memory:boolean; routing:Routing; chats:{id:string; title:string;project?:string}[]; preferences:Prefs }
 export type Catalog = {
   engines?:Record<string,string>
   available:boolean
@@ -97,6 +98,8 @@ function Diagnostics({model, context, health}:{model?:Catalog['models'][number];
 }
 
 export function Chat({ online, health, core }:{online:boolean; health:ReactNode; core:ReactNode}) {
+  const [lab,setLab]=useState(false)
+  const trial=useRef<TaskHandle>(null)
   const [task,attach]=useState<{id:string;goal:string}>()
   const [suggestions,offer]=useState<Record<string,string>>({})
   const [project,setProject]=useState('')
@@ -169,6 +172,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
       if (disposed) return
       setChats(data.chats)
       setPrefs(data.preferences)
+      setLab(!!data.taskLab)
       setMemory(data.memory)
       setProjects(data.projects||[])
       setProject(data.chats[0]?.project || '')
@@ -193,7 +197,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
   useEffect(()=>window.chat.subscribe((id,e)=>{
     const active=jobs.current.get(id)
     if (!active) return
-    if(focused.current===active.chat)voice.current?.event(id,e.status,e.delta)
+    if(focused.current===active.chat)voice.current?.event(id,lab&&e.status==='cancelled'?'done':e.status,e.delta)
     if (e.error) {
       errors.current.set(active.chat,e.error)
       if (focused.current===active.chat) setError(e.error)
@@ -202,7 +206,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
     const turn=active.turn
     active.turn={...turn,model:e.model || turn.model,status:e.status,reason:e.reason,answer:turn.answer+(e.delta || ''),metrics:e.metrics || turn.metrics}
     if (focused.current===active.chat) refreshJobs()
-  }),[])
+  }),[lab])
   useEffect(()=>{
     if (feed.current) feed.current.scrollTop = feed.current.scrollHeight
   },[history])
@@ -250,7 +254,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
   async function cancel() {
     const currentJob=[...jobs.current.values()].find(j=>j.chat===focused.current)
     if (!currentJob || currentJob.stopping) return
-    voice.current?.stop()
+    if(!lab)voice.current?.stop()
     currentJob.stopping=true
     refreshJobs()
     try {
@@ -262,7 +266,11 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
     }
     refreshJobs()
   }
-  function open(chat=uuid(),isPrivate=false) {
+  function open(chat=uuid(),isPrivate=false,nextProject?:string) {
+    if(lab&&!privateId.current&&trial.current?.capture()&&!chats.some(c=>c.id===selected)){
+      if(!confirm('У задачи ещё нет сохранённого чата. Остановить её перед переходом?'))return
+      trial.current.capture()?.()
+    }
     if(privateId.current){
       if([...jobs.current.values()].some(j=>j.temporary))return
       const old=privateId.current
@@ -276,6 +284,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
     setTemporary(isPrivate)
     attach(undefined)
     if(isPrivate)setProject('')
+    else if(nextProject!==undefined)setProject(nextProject)
     if(chat===focused.current) return
     resetRoute()
     focused.current=chat
@@ -326,7 +335,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
       <button className="private" disabled={temporary&&busy} onClick={()=>open(uuid(),!temporary)}>{temporary?'Закрыть временный чат':'Временный чат'}</button>
       {hasMemory&&<>
         <button className="mem-button" disabled={temporary||running.length>0} onClick={()=>show('Память')}>Память и проекты</button>
-        <select aria-label="Текущий проект" disabled={temporary} value={project} onChange={e=>{setProject(e.target.value);open()}}>
+        <select aria-label="Текущий проект" disabled={temporary} value={project} onChange={e=>{open(uuid(),false,e.target.value)}}>
           <option value="">Без проекта</option>
           {projects.map(p=><option key={p.id} value={p.id}>{p.title}</option>)}
         </select>
@@ -406,6 +415,8 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
           </div>
         </div>)}
       </div>
+      {lab&&online&&<TaskPanel key={selected+project} ref={trial} chat={selected} project={project}
+        temporary={temporary} note={task?.id}/>}
       {task&&!temporary&&<div className="task-choice">Задача · {task.goal} <button disabled={busy} onClick={()=>attach(undefined)}>Отсоединить</button></div>}
       {error && <div role="alert">{error}</div>}
       {!multi && model?.blocked && <div role="alert">{model.blocked}</div>}
@@ -422,7 +433,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
         </select>
         {parent&&<button onClick={resetRoute}>Отменить передачу</button>}
       </div>}
-      <Voice ref={voice} online={online} hide={id=>hide(prev=>[...prev,id])}
+      <Voice captureStop={lab?()=>trial.current?.capture():undefined} ref={voice} online={online} hide={id=>hide(prev=>[...prev,id])}
         draft={(value,auto)=>{
           const next=[text.trim(),value].filter(Boolean).join(' ')
           if(next.length>16000){setError('Слишком длинный черновик. Сократите текст и повторите.');return}
@@ -434,7 +445,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
         <textarea aria-label="Сообщение" ref={input} value={text} placeholder="Напишите сообщение…" rows={2}
           onChange={e=>{setText(e.target.value);drafts.current.set(selected,e.target.value)}} maxLength={16000}
           onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();void send()}}}/>
-        {busy?<button className="stop" disabled={stopping} onClick={cancel}>{stopping?'Остановка…':'■ Стоп'}</button>:
+        {busy?<button className="stop" disabled={stopping} onClick={cancel}>{stopping?'Остановка…':lab?'Стоп текст':'■ Стоп'}</button>:
           <button className="send" disabled={!canSend || !text.trim()} onClick={()=>void send()}>Отправить ↑</button>}
       </div>
       <footer>
@@ -447,7 +458,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
       {panel==='Безопасность и разрешения'&&<Permissions/>}
       {panel==='Память'&&hasMemory&&!temporary&&<Memory project={project} projects={projects} seed={seed}
         selectTask={n=>{attach(n);dialog.current?.close();input.current?.focus()}}
-        visit={chat=>{dialog.current?.close();setProject(chats.find(c=>c.id===chat)?.project||'');open(chat)}}
+        visit={chat=>{dialog.current?.close();open(chat,false,chats.find(c=>c.id===chat)?.project||'')}}
         refresh={async (created,action)=>{
           if(action==='save'&&seed&&!seed.source){setText('');drafts.current.delete(selected)}
           if(seed?.source)offer(prev=>({...prev,[seed.source!]:''}))

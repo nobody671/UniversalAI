@@ -54,7 +54,7 @@ def review(gate, task):
         return dict(token=token, choices=choices, details=details)
 
 
-def mount_permissions(api, gate):
+def mount_permissions(api, gate, lab=None):
     @api.post("/v1/permissions")
     async def state():
         return snapshot(gate)
@@ -85,6 +85,8 @@ def mount_permissions(api, gate):
                 return False
             if req.action=="reset":
                 gate.revoke()
+                if lab:
+                    lab.stop_all()
             elif req.action=="revoke":
                 gate.revoke(req.key)
             elif req.action=="level" and req.key in ("0","1","2","3","4"):

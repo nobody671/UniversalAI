@@ -1,7 +1,7 @@
 // Chromium fake devices only. Substitute a real WinRT-generated stream for the second PTT.
 const assert=require('node:assert/strict')
 const delay=require('node:timers/promises').setTimeout
-module.exports=async(win,js)=>{
+module.exports=async(win,js,task=false)=>{
   win.focus()
   const wait=async condition=>{
     for(let i=0;i<140;i++){
@@ -13,6 +13,11 @@ module.exports=async(win,js)=>{
   await wait("document.querySelector('[data-ptt]')?.disabled===false")
   assert.equal(await js("navigator.mediaDevices.getUserMedia({audio:true}).then(s=>{s.getTracks().forEach(t=>t.stop());return true},()=>false)"),false)
   const key=type=>win.webContents.sendInputEvent({type,keyCode:'F8'})
+  if(task){
+    await wait("!!document.querySelector('[data-act=start]')")
+    await js("document.querySelector('[data-act=start]').click()")
+    await wait("!!document.querySelector('[data-act=confirm]')")
+  }
   key('keyDown')
   await wait("document.querySelector('.voice').innerText.includes('Слушаю')")
   await js("document.querySelector('.voice button:last-child').click()")
@@ -21,7 +26,7 @@ module.exports=async(win,js)=>{
     const options=await window.chat.call('voices')
     const engine=Object.keys(options.tts)[0]
     const {wav,error}=await window.chat.call('speech',{id:crypto.randomUUID(),kind:'tts',
-      engine,voice:options.tts[engine][0],text:'Сегодня утром я прочитал интересную книгу.'})
+      engine,voice:options.tts[engine][0],text:${task?"'Останови задачу.'":"'Сегодня утром я прочитал интересную книгу.'"}})
     if(error)throw Error(error)
     const ctx=new AudioContext()
     const audio=await ctx.decodeAudioData(Uint8Array.from(atob(wav),c=>c.charCodeAt(0)).buffer)
@@ -35,8 +40,15 @@ module.exports=async(win,js)=>{
   })()`)
   key('keyDown')
   await wait("document.querySelector('.voice').innerText.includes('Слушаю')")
-  await delay(4900)
+  await delay(task?2400:4900)
   key('keyUp')
+  if(task){
+    await wait("document.querySelector('.task-lab').dataset.state==='cancelled'")
+    assert.equal(await js("document.querySelector('.composer textarea').value"),'')
+    assert.equal(await js("window.fixture.active"),false)
+    assert.equal(await js("document.querySelectorAll('.turn').length"),0)
+    return
+  }
   await wait("document.querySelector('.composer textarea').value.includes('книгу')")
   assert.equal(await js("window.fixture.active"),false)
   assert.equal(await js("document.querySelectorAll('.turn').length"),0)

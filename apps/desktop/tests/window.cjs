@@ -4,13 +4,14 @@ process.env.UNIVERSAL_TEST = '1'
 const mode = process.argv.at(-1)
 if(process.env.TEST_SOFTWARE_DISPLAY==='1')app.disableHardwareAcceleration()
 // Explicit no-engine profile. Do not start a GPU runtime for CPU-only scenarios.
-if(['permissions','library','voice','resources'].includes(mode) ||
+if(['taskVoice','executor','permissions','library','voice','resources'].includes(mode) ||
    (process.env.TEST_SOFTWARE_DISPLAY==='1' && ['normal','measure','backend','renderer','crash','offline','manual','overlap'].includes(mode))){
   require('node:assert/strict').match(process.env.TRIAL_PROFILE,/^trial-[a-f0-9]{32}$/)
   process.env.LOCALAPPDATA=require('node:path').join(process.env.LOCALAPPDATA,
     'UniversalAI/tests/multimodel',process.env.TRIAL_PROFILE,'empty-runtime')
 }
-if(mode==='voice'){
+if(mode==='executor'||mode==='taskVoice')process.env.UNIVERSAL_TEST='executor'
+if(mode==='voice'||mode==='taskVoice'){
   app.commandLine.appendSwitch('use-fake-device-for-media-stream')
   app.commandLine.appendSwitch('mute-audio')
 }
@@ -64,6 +65,12 @@ async function run() {
   assert.equal(await js("typeof require + typeof process + Object.keys(window.core).join()"), 'undefinedundefinedcheck')
   assert.equal(await js("document.documentElement.lang"), 'ru')
   assert.ok(window.isVisible())
+  if(mode==='taskVoice')await require('./voice.cjs')(window,js,true)
+  if(mode==='executor')await require('./executor.cjs')(js)
+  if(mode==='permissions'){
+    assert.equal(await js("!!document.querySelector('.task-lab')"),false)
+    await assert.rejects(service.call('taskLab',{action:'state',chat:require('node:crypto').randomUUID()},()=>{}))
+  }
   if(mode==='permissions') await require('./permissions.cjs')(js,service)
   if(mode==='voice') await require('./voice.cjs')(window,js)
   if (mode === 'endurance') {

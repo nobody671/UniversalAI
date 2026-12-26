@@ -167,3 +167,11 @@ aside select {width:100%;text-overflow:ellipsis}
 .permissions button {margin:4px 8px 4px 0}
 .permissions > div {border-top:1px solid var(--line);padding:12px 0}
 .permissions select {max-width:100%}
+
+.task-lab {margin:4px 5%;padding:8px 12px;border:1px solid #987538;border-radius:12px;
+ background:#202735;display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px}
+.task-lab strong,.task-lab[data-state=unknown] span {color:#ffd681}
+.task-lab progress {width:86px;accent-color:var(--mint)}
+.task-lab button {padding:6px 10px;background:#31465a}
+.task-lab button[data-act=cancel] {color:#ffb1ad}
+.task-lab small {width:100%;color:#b4cadd}
