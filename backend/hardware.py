@@ -6,6 +6,41 @@ import subprocess
 import time
 
 import psutil
+from windows_job import Job
+
+
+_retry_after = 0.0
+
+
+def gpu_snapshot():
+    # subprocess.run() drains pipes after timeout, which can block on a stalled driver.
+    global _retry_after
+    if time.monotonic() < _retry_after:
+        return b""
+    # Do not pile up further requests across app restarts during a driver stall.
+    if sum(p.info["name"] == "nvidia-smi.exe" for p in psutil.process_iter(["name"])) >= 2:
+        _retry_after = time.monotonic() + 10
+        return b""
+    exe = Path(os.environ["SystemRoot"]) / "System32/nvidia-smi.exe"
+    child = subprocess.Popen([str(exe), "--query-gpu=memory.free,memory.total,utilization.gpu",
+                              "--format=csv,noheader,nounits"], stdout=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+    job = None
+    try:
+        job = Job(child)
+        if child.wait(timeout=2):
+            return b""
+        return child.stdout.read(8192)
+    except subprocess.TimeoutExpired:
+        _retry_after = time.monotonic() + 60
+        return b""
+    finally:
+        if job:
+            job.close()
+        elif child.poll() is None:
+            child.kill()
+        child.stdout.close()
 
 
 def resources():
@@ -13,11 +48,7 @@ def resources():
     ram = psutil.virtual_memory()
     data = dict(ram=ram.available, total=ram.total, gpu=None, cpu=psutil.cpu_percent(), devices=[])
     try:
-        exe = Path(os.environ["SystemRoot"]) / "System32/nvidia-smi.exe"
-        result = subprocess.run([str(exe), "--query-gpu=memory.free,memory.total,utilization.gpu",
-                                 "--format=csv,noheader,nounits"], capture_output=True,
-                                timeout=2, creationflags=subprocess.CREATE_NO_WINDOW, check=True)
-        for line in result.stdout.splitlines():
+        for line in gpu_snapshot().splitlines():
             free, total, load = map(int, line.split(b","))
             if not (0 <= free <= total and total and 0 <= load <= 100):
                 raise ValueError()

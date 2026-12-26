@@ -1,16 +1,19 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Roles, roles, Choices, TextRoles, type Routing } from './Roles'
 import { Resources } from './Resources'
+import {Memory, type Project} from './Memory'
 import { Library } from './Library'
+import { Permissions } from './Permissions'
+import {Voice,type Control} from './Voice'
 
 type Prefs = {
   placement:'cpu'|'gpu'
   model:string; context:number; user:string; name:string; language:string
   tone:string; address:string; detail:string; humor:boolean; instruction:string
 }
-type Metrics = { route?:{role:string; reason:string; engine:string; key:string; depth:number; ms:number}; placement?:string; reused?:boolean; first?:number; speed?:number; tokens?:number; limit?:boolean; skipped?:number; load?:number; gpuLayers?:number }
-type Turn = { reason?:string; id:string; question:string; answer:string; model:string; status:string; metrics:Metrics }
-type State = { routing:Routing; chats:{id:string; title:string}[]; preferences:Prefs }
+type Metrics = {memoryCount?:number;task?:string; route?:{role:string; reason:string; engine:string; key:string; depth:number; ms:number}; placement?:string; reused?:boolean; first?:number; speed?:number; tokens?:number; limit?:boolean; skipped?:number; load?:number; gpuLayers?:number }
+type Turn = { used?:Record<string,string>[]; reason?:string; id:string; question:string; answer:string; model:string; status:string; metrics:Metrics }
+type State = { projects:Project[];memory:boolean; routing:Routing; chats:{id:string; title:string;project?:string}[]; preferences:Prefs }
 export type Catalog = {
   engines?:Record<string,string>
   available:boolean
@@ -20,10 +23,12 @@ export type Catalog = {
 }
 type StorageInfo = {path:string; configured:boolean}
 type Details = {context:number|null; capabilities:string[]; version:string}
-type Progress = {model?:string;reason?:string;status:string; metrics?:Metrics; delta?:string; error?:string}
+type Progress = {suggestion?:string;model?:string;reason?:string;status:string; metrics?:Metrics; delta?:string; error?:string}
 declare global {
   interface Window {
     chat: {
+      permissions(action:string,key:string):Promise<unknown>
+      voiceSettings(settings?:object):Promise<object>
       operation(action:string,id:string,chooseFolder?:boolean):Promise<import('./Library').Transfers|null>
       onDrop(fn:(value:import('./Library').Snapshot|null)=>void):()=>void
       pick(kind:'files'|'folder',recursive?:boolean):Promise<import('./Library').Snapshot|null>
@@ -92,12 +97,20 @@ function Diagnostics({model, context, health}:{model?:Catalog['models'][number];
 }
 
 export function Chat({ online, health, core }:{online:boolean; health:ReactNode; core:ReactNode}) {
+  const [task,attach]=useState<{id:string;goal:string}>()
+  const [suggestions,offer]=useState<Record<string,string>>({})
+  const [project,setProject]=useState('')
+  const [projects,setProjects]=useState<Project[]>([])
+  const [hasMemory,setMemory]=useState(false)
+  const [seed,setSeed]=useState<{source?:string;text:string}>()
+  const [temporary,setTemporary]=useState(false)
+  const privateId=useRef('')
   const [chats, setChats] = useState<State['chats']>([])
   const [prefs, setPrefs] = useState<Prefs>()
   const [catalog, setCatalog] = useState<Catalog>()
   const [selected, setSelected] = useState(uuid)
   const [rows, setHistory] = useState<Turn[]>([])
-  type Job = {chat:string; turn:Turn; stopping:boolean}
+  type Job = {project:string;temporary:boolean;chat:string; turn:Turn; stopping:boolean}
   const jobs = useRef(new Map<string,Job>())
   const focused = useRef(selected)
   const [,redraw] = useState(0)
@@ -125,6 +138,8 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
   const dialog = useRef<HTMLDialogElement>(null)
   const feed = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
+  const voice = useRef<Control>(null)
+  const [hidden,hide]=useState<string[]>([])
   const current = chats.find(c=>c.id === selected)
   const model = online ? catalog?.models.find(m=>m.name === prefs?.model) : undefined
   const actual=job?.turn.metrics.route
@@ -154,6 +169,9 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
       if (disposed) return
       setChats(data.chats)
       setPrefs(data.preferences)
+      setMemory(data.memory)
+      setProjects(data.projects||[])
+      setProject(data.chats[0]?.project || '')
       route(data.routing)
       if (data.chats.length) setSelected(data.chats[0].id)
       void refresh()
@@ -166,19 +184,21 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
     setHistory([])
     focused.current=selected
     setError(errors.current.get(selected) || '')
-    if (online) call<Turn[]>('history',{chat:selected}).then(rows=>{
+    if (online) call<Turn[]>('history',{chat:selected,project,temporary}).then(rows=>{
       if (!disposed) setHistory(rows)
     }).catch(()=>setError('Не удалось открыть диалог'))
     return () => { disposed = true }
-  },[selected,online])
+  },[selected,online,project,temporary])
 
   useEffect(()=>window.chat.subscribe((id,e)=>{
     const active=jobs.current.get(id)
     if (!active) return
+    if(focused.current===active.chat)voice.current?.event(id,e.status,e.delta)
     if (e.error) {
       errors.current.set(active.chat,e.error)
       if (focused.current===active.chat) setError(e.error)
     }
+    if(e.suggestion&&!active.temporary)offer(prev=>({...prev,[id]:e.suggestion!}))
     const turn=active.turn
     active.turn={...turn,model:e.model || turn.model,status:e.status,reason:e.reason,answer:turn.answer+(e.delta || ''),metrics:e.metrics || turn.metrics}
     if (focused.current===active.chat) refreshJobs()
@@ -187,22 +207,28 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
     if (feed.current) feed.current.scrollTop = feed.current.scrollHeight
   },[history])
 
-  async function send() {
-    const question = text.trim()
+  async function send(value=text) {
+    const question = value.trim()
     if (!question || !prefs || !canSend ||
         [...jobs.current.values()].some(j=>j.chat===selected)) return
+    if(hasMemory&&!temporary&&/^запомни(?:[,:]|\s)/i.test(question)){
+      setSeed({text:question.replace(/^запомни[,: ]*/i,'')})
+      show('Память')
+      return
+    }
     const id = uuid()
+    voice.current?.begin(id)
     const turn:Turn={id,question,answer:'',model:'Выбор исполнителя…',status:'loading',metrics:{}}
     resetRoute()
-    jobs.current.set(id,{chat:selected,turn,stopping:false})
+    jobs.current.set(id,{project,temporary,chat:selected,turn,stopping:false})
     refreshJobs()
     errors.current.delete(selected)
     drafts.current.delete(selected)
     setError('')
     setText('')
     try {
-      await call('send',{chat:selected,id,text:question,preferences:prefs,role:role||null,override:override||null,parent:parent||null})
-      const [saved,state]=await Promise.all([call<Turn[]>('history',{chat:selected}),call<State>('state')])
+      await call('send',{task:task?.id||null,project,temporary,chat:selected,id,text:question,preferences:prefs,role:role||null,override:override||null,parent:parent||null})
+      const [saved,state]=await Promise.all([call<Turn[]>('history',{chat:selected,project,temporary}),call<State>('state')])
       if (!saved.some(r=>r.id===id)) {
         drafts.current.set(selected,question)
         if(focused.current===selected) setText(question)
@@ -210,6 +236,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
       if(focused.current===selected) setHistory(saved)
       setChats(state.chats)
     } catch {
+      if(focused.current===selected)voice.current?.stop()
       const message='Не удалось завершить запрос. Проверьте соединение и историю.'
       errors.current.set(selected,message)
       drafts.current.set(selected,question)
@@ -223,6 +250,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
   async function cancel() {
     const currentJob=[...jobs.current.values()].find(j=>j.chat===focused.current)
     if (!currentJob || currentJob.stopping) return
+    voice.current?.stop()
     currentJob.stopping=true
     refreshJobs()
     try {
@@ -234,7 +262,20 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
     }
     refreshJobs()
   }
-  function open(chat=uuid()) {
+  function open(chat=uuid(),isPrivate=false) {
+    if(privateId.current){
+      if([...jobs.current.values()].some(j=>j.temporary))return
+      const old=privateId.current
+      if(!confirm('Закрыть временный чат? Его сообщения будут потеряны.'))return
+      void call('endTemporary',{chat:old,temporary:true}).catch(()=>setError('Закройте приложение, чтобы освободить временный чат.'))
+      drafts.current.delete(old);errors.current.delete(old)
+    }
+    voice.current?.reset()
+    hide([])
+    privateId.current=isPrivate?chat:''
+    setTemporary(isPrivate)
+    attach(undefined)
+    if(isPrivate)setProject('')
     if(chat===focused.current) return
     resetRoute()
     focused.current=chat
@@ -245,7 +286,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
   }
   useEffect(()=>{
     const key = (e:KeyboardEvent)=>{
-      if (dialog.current?.open) return
+      if (document.querySelector('dialog[open]')) return
       if (e.key==='Escape') void cancel()
       if (e.ctrlKey && e.code==='KeyN') { e.preventDefault(); open() }
     }
@@ -259,7 +300,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
   }
   async function change(action:string, data:object) {
     try {
-      await call(action,data)
+      await call(action,action==="delete"||action==="rename"?{...data,project}:data)
       const state = await call<State>('state')
       setChats(state.chats)
       if (action==='save') setPrefs(state.preferences)
@@ -282,12 +323,21 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
         <button className="diagnose" onClick={()=>show('Диагностика')}>Диагностика</button>
       </section>
       <button className="new" onClick={()=>open()}>＋ Новый чат</button>
+      <button className="private" disabled={temporary&&busy} onClick={()=>open(uuid(),!temporary)}>{temporary?'Закрыть временный чат':'Временный чат'}</button>
+      {hasMemory&&<>
+        <button className="mem-button" disabled={temporary||running.length>0} onClick={()=>show('Память')}>Память и проекты</button>
+        <select aria-label="Текущий проект" disabled={temporary} value={project} onChange={e=>{setProject(e.target.value);open()}}>
+          <option value="">Без проекта</option>
+          {projects.map(p=><option key={p.id} value={p.id}>{p.title}</option>)}
+        </select>
+      </>}
       <small className="caption">ДИАЛОГИ</small>
-      <nav>{[...running.filter(j=>!chats.some(c=>c.id===j.chat)).map(j=>({id:j.chat,title:j.turn.question.slice(0,42)})),...chats].map(c=><button key={c.id} title={c.title}
+      <nav>{[...running.filter(j=>!j.temporary && j.project===project && !chats.some(c=>c.id===j.chat)).map(j=>({id:j.chat,title:j.turn.question.slice(0,42)})),...chats.filter(c=>(c.project||"")===project)].map(c=><button key={c.id} title={c.title}
         className={selected===c.id?'active':''} onClick={()=>open(c.id)}>{running.some(j=>j.chat===c.id)?"◉ ":""}{c.title}</button>)}</nav>
       <button className="models" disabled={busy || !online || !prefs} onClick={()=>show('Модели')}>◫ Модели</button>
       <button className="role-button" disabled={!routing || !online} onClick={()=>show('Роли')}>◇ Роли</button>
       <button className="resource-button" disabled={!online} onClick={()=>show('Ресурсы')}>◔ Ресурсы{running.length?' · '+running.length:''}</button>
+      <button className="security" disabled={!online} onClick={()=>show('Безопасность и разрешения')}>Безопасность и разрешения</button>
       <button className="settings" disabled={busy || !prefs} onClick={()=>show('Настройки')}>⚙ Настройки</button>
     </aside>
     <article>
@@ -299,7 +349,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
           {catalog?.models.map(m=><option disabled={!!m.blocked} value={m.name} key={m.name}>{m.label ? m.label+' · '+m.path : m.name}</option>)}
         </select>}
         <small>{prefs?.context} токенов</small>
-        <span className="badge">● Локально</span>
+        <span className="badge">{temporary?'Временный · без истории и памяти':'● Локально'}</span>
       </header>
       {current && <div className="title"><strong>{current.title}</strong>
         <button disabled={busy} onClick={()=>show('Переименовать')}>Переименовать</button>
@@ -308,6 +358,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
         {!history.length && <div className="welcome"><span>✳</span>
           <h2>С чего начнём{prefs?.user?', '+prefs.user:''}?</h2>
           <p>{!online?'Ожидание ядра…':!catalog?'Проверяем локальные модели…':
+            temporary?'Сообщения останутся в оперативной памяти до закрытия чата. Воспоминания отключены.':
             !catalog.available?'Нет доступных движков. Проверьте установку.':
             multi?'Выберите роль или оставьте текущие назначения.':
             !model?'Выберите установленную локальную модель.':
@@ -318,8 +369,22 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
         {history.map(r=><div className="turn" key={r.id}>
           <div className="question">{r.question}</div>
           <small className="byline">✳ {prefs?.name || 'UniversalAI'} · {r.model}</small>
-          <div className="answer">{r.answer}</div>
+          {hidden.includes(r.id)?<details><summary>Показать текст</summary><div className="answer">{r.answer}</div></details>:
+            <div className="answer">{r.answer}</div>}
           <div className="meta">
+            {hasMemory&&!temporary&&!running.length&&r.status==='done'&&<button className="remember" onClick={()=>{
+              setSeed({source:r.id,text:r.question.replace(/^запомни[,: ]*/i,'')});show('Память')
+            }}>Запомнить вопрос</button>}
+            {r.used?.length?<details className="used"><summary>Использованная память · {r.used.length}</summary>
+              {r.used.map((item,i)=><div key={i}>{Object.entries(item).map(([k,v])=><p key={k}>{k} · {v}</p>)}</div>)}
+            </details>:null}
+            {(r.metrics.memoryCount||0)>(r.used?.length||0)&&<small>Часть использованных записей изменена или удалена.</small>}
+            {suggestions[r.id]==='suggest'&&!temporary&&<span>Запомнить это предпочтение?
+              <button disabled={running.length>0} onClick={()=>{setSeed({source:r.id,text:r.question});show('Память')}}>Проверить и сохранить</button>
+              <button onClick={()=>offer(prev=>({...prev,[r.id]:''}))}>Нет</button></span>}
+            {suggestions[r.id]==='saved'&&<small>Предпочтение записано автоматически</small>}
+            {suggestions[r.id]==='failed'&&<small>Не удалось запомнить предпочтение</small>}
+            {suggestions[r.id]==='pending'&&<small>Есть противоречие. Проверьте раздел «Память».</small>}
             {r.metrics.route && <span className="role">{roles[r.metrics.route.role]} · {r.metrics.route.engine} · {r.metrics.route.reason}{r.metrics.route.depth?' · шаг '+(r.metrics.route.depth+1):''}</span>}
             {r.id===latest?.id && !busy && (r.metrics.route?.depth || 0)<3 &&
               <button className="handoff" onClick={()=>{
@@ -341,6 +406,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
           </div>
         </div>)}
       </div>
+      {task&&!temporary&&<div className="task-choice">Задача · {task.goal} <button disabled={busy} onClick={()=>attach(undefined)}>Отсоединить</button></div>}
       {error && <div role="alert">{error}</div>}
       {!multi && model?.blocked && <div role="alert">{model.blocked}</div>}
       {!multi && catalog && prefs?.model && !model && <div role="alert">Выбранная модель недоступна. Проверьте источник или выберите другую модель.</div>}
@@ -356,20 +422,42 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
         </select>
         {parent&&<button onClick={resetRoute}>Отменить передачу</button>}
       </div>}
+      <Voice ref={voice} online={online} hide={id=>hide(prev=>[...prev,id])}
+        draft={(value,auto)=>{
+          const next=[text.trim(),value].filter(Boolean).join(' ')
+          if(next.length>16000){setError('Слишком длинный черновик. Сократите текст и повторите.');return}
+          setText(next);drafts.current.set(selected,next)
+          if(auto&&!text.trim()&&canSend&&!busy&&!dialog.current?.open&&document.hasFocus())void send(next)
+          else input.current?.focus()
+        }}/>
       <div className="composer">
         <textarea aria-label="Сообщение" ref={input} value={text} placeholder="Напишите сообщение…" rows={2}
           onChange={e=>{setText(e.target.value);drafts.current.set(selected,e.target.value)}} maxLength={16000}
           onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();void send()}}}/>
         {busy?<button className="stop" disabled={stopping} onClick={cancel}>{stopping?'Остановка…':'■ Стоп'}</button>:
-          <button className="send" disabled={!canSend || !text.trim()} onClick={send}>Отправить ↑</button>}
+          <button className="send" disabled={!canSend || !text.trim()} onClick={()=>void send()}>Отправить ↑</button>}
       </div>
       <footer>
         {online && stats && <>Свободно RAM {gib(stats.ram)} / {gib(stats.total)} ГиБ · VRAM {stats.gpu==null?'—':
           gib(stats.gpu)+' / '+gib(stats.gpuTotal)+' ГиБ · GPU '+stats.load+'%'}</>}
       </footer>
     </article>
-    <dialog ref={dialog} onClose={()=>{setPanel('');nominate('')}}>
+    <dialog ref={dialog} onClose={()=>{setPanel('');nominate('');setSeed(undefined)}}>
       <h2>{panel}</h2>
+      {panel==='Безопасность и разрешения'&&<Permissions/>}
+      {panel==='Память'&&hasMemory&&!temporary&&<Memory project={project} projects={projects} seed={seed}
+        selectTask={n=>{attach(n);dialog.current?.close();input.current?.focus()}}
+        visit={chat=>{dialog.current?.close();setProject(chats.find(c=>c.id===chat)?.project||'');open(chat)}}
+        refresh={async (created,action)=>{
+          if(action==='save'&&seed&&!seed.source){setText('');drafts.current.delete(selected)}
+          if(seed?.source)offer(prev=>({...prev,[seed.source!]:''}))
+          setSeed(undefined)
+          attach(undefined)
+          const state=await call<State>('state')
+          setProjects(state.projects)
+          if(created){setProject(created);open();dialog.current?.close()}
+          else setHistory(await call<Turn[]>('history',{chat:selected,project}))
+        }}/>}
       {panel==='Модели' && prefs && <Library assign={name=>{nominate(name);setPanel('Роли')}} catalog={catalog} context={prefs.context} selected={multi?override:model?.name}
         choose={name=>{
           if(multi){pick(name);dialog.current?.close()}
@@ -400,7 +488,7 @@ export function Chat({ online, health, core }:{online:boolean; health:ReactNode;
       </form>}
       {panel==='Переименовать' && <><input aria-label="Название" value={title} maxLength={80} onChange={e=>setTitle(e.target.value)}/>
         <button disabled={!title.trim()} onClick={()=>change('rename',{chat:selected,title})}>Сохранить</button></>}
-      {panel==='Удалить диалог' && <><p>Удалить «{current?.title}» и все его сообщения?</p>
+      {panel==='Удалить диалог' && <><p>Удалить «{current?.title}» и все его сообщения вместе с привязанными к ним записями памяти?</p>
         <button className="stop" onClick={()=>change('delete',{chat:selected})}>Удалить навсегда</button></>}
       <button onClick={()=>dialog.current?.close()}>{['Диагностика','Модели','Ресурсы'].includes(panel)?'Закрыть':'Отмена'}</button>
     </dialog>

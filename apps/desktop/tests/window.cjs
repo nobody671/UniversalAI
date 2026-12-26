@@ -2,13 +2,26 @@
 const { app, session } = require('electron')
 process.env.UNIVERSAL_TEST = '1'
 const mode = process.argv.at(-1)
-const trial = ['endurance','fresh','resumeUI','breakUI','recoverUI'].includes(mode)
+if(process.env.TEST_SOFTWARE_DISPLAY==='1')app.disableHardwareAcceleration()
+// Explicit no-engine profile. Do not start a GPU runtime for CPU-only scenarios.
+if(['permissions','library','voice','resources'].includes(mode) ||
+   (process.env.TEST_SOFTWARE_DISPLAY==='1' && ['normal','measure','backend','renderer','crash','offline','manual','overlap'].includes(mode))){
+  require('node:assert/strict').match(process.env.TRIAL_PROFILE,/^trial-[a-f0-9]{32}$/)
+  process.env.LOCALAPPDATA=require('node:path').join(process.env.LOCALAPPDATA,
+    'UniversalAI/tests/multimodel',process.env.TRIAL_PROFILE,'empty-runtime')
+}
+if(mode==='voice'){
+  app.commandLine.appendSwitch('use-fake-device-for-media-stream')
+  app.commandLine.appendSwitch('mute-audio')
+}
+if(mode==='voiceChat')app.commandLine.appendSwitch('mute-audio')
+const trial = ['voiceChat','endurance','fresh','memoryUI','memoryRestart','resumeUI','breakUI','recoverUI'].includes(mode)
 if (trial) {
   require('node:assert/strict').match(process.env.TRIAL_PROFILE, /^trial-[a-f0-9]{32}$/)
   process.env.UNIVERSAL_TEST = process.env.TRIAL_PROFILE
 }
 if (['dual','direct'].includes(mode)) process.env.UNIVERSAL_TEST = 'direct'
-if (!['live','restore','diagnostics','dual','breakUI','recoverUI'].includes(mode)) {
+if (!['voiceChat','live','restore','diagnostics','dual','breakUI','recoverUI'].includes(mode)) {
   process.env.OLLAMA_MODELS = require('node:path').join(process.env.LOCALAPPDATA,'UniversalAI/tests/empty-models')
 }
 if (trial || mode === 'offline' || mode === 'live') {
@@ -51,6 +64,8 @@ async function run() {
   assert.equal(await js("typeof require + typeof process + Object.keys(window.core).join()"), 'undefinedundefinedcheck')
   assert.equal(await js("document.documentElement.lang"), 'ru')
   assert.ok(window.isVisible())
+  if(mode==='permissions') await require('./permissions.cjs')(js,service)
+  if(mode==='voice') await require('./voice.cjs')(window,js)
   if (mode === 'endurance') {
     // Chromium defers dialog close events in a minimized renderer. Exercise visible-time behavior.
     window.webContents.setBackgroundThrottling(false)
@@ -183,6 +198,7 @@ async function run() {
     } else {
     if (mode !== 'library') await wait("document.querySelector('header select').value === 'qwen3:4b-instruct-2507-q4_K_M'")
     if (mode !== 'restore') {
+      await wait("document.querySelector('.models')?.disabled===false")
       await js("document.querySelector('.models').click()")
       await wait("!!document.querySelector('.library input')")
       if (mode === 'library') {
@@ -297,6 +313,10 @@ async function run() {
   }
   }
   if (trial) assert.equal(externalRequests,0)
+  if(mode==='measure'){
+    const {stats}=await service.call('resources',{},()=>{})
+    console.error('GPU free bytes, utilization %',stats.gpu,stats.load)
+  }
   const metrics = app.getAppMetrics()
   console.log('READY ' + JSON.stringify({
     pid: service.pid, launcher: service.launcher, port: service.port, electron: metrics.map(m => m.pid)

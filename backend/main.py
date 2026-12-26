@@ -25,6 +25,8 @@ from providers import Providers
 from provider import Ollama
 from management import Management, mount_management
 from storage import Store
+from voice import mount_voice
+from permission_api import mount_permissions
 
 HOST = "127.0.0.1"
 ORIGIN = "app://universalai"
@@ -42,7 +44,7 @@ def create_api(port: int, token: bytes) -> FastAPI:
     else:
         # Never route a misspelled test profile to the user's database.
         filename = {"": "data/universalai.db", "1": "tests/smoke.db", "direct": "tests/direct.db"}[profile]
-    store = Store(folder / filename)
+    store = Store(folder / filename, isolated_v3=bool(profile), new_profile=True)
     library = Library(store)
     runtime_root = folder / "tests" / "isolated" if os.environ.get("UNIVERSAL_TEST") == "1" else folder
     provider = Providers(Ollama(), LlamaCpp(runtime_root, library))
@@ -58,6 +60,8 @@ def create_api(port: int, token: bytes) -> FastAPI:
             await operations.close()
             await manager.pool.close()
             await provider.reset()
+            for tmp in manager.temporary.values():
+                tmp.db.close()
             store.db.close()
 
     api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifetime)
@@ -67,6 +71,8 @@ def create_api(port: int, token: bytes) -> FastAPI:
                             folder / "tests" / "isolated-ollama" if test else None)
     mount_management(api, operations)
     mount(api, manager)
+    mount_voice(api, manager.pool)
+    mount_permissions(api, manager.gate)
     mount_library(api, library, provider, manager.monitor, manager)
 
     @api.exception_handler(RequestValidationError)
@@ -92,8 +98,9 @@ def create_api(port: int, token: bytes) -> FastAPI:
         ):
             return Response(status_code=401)
         size = headers.get("content-length", "0")
-        if ("transfer-encoding" in headers or not size.isdecimal() or len(size) > 5
-                or int(size) > 65536 or (request.method != "POST" and size != "0")
+        limit = 1284096 if request.url.path == "/v1/speech" else 65536
+        if ("transfer-encoding" in headers or not size.isdecimal() or len(size) > len(str(limit))
+                or int(size) > limit or (request.method != "POST" and size != "0")
                 or (request.method == "POST" and headers.get("content-type") != "application/json")
                 or request.url.query or len(request.scope["raw_path"]) > 128):
             return Response(status_code=400)

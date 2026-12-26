@@ -135,3 +135,35 @@ dialog:has(.roles) { width:610px; max-height:88vh }
 
 .library progress { width:100%; margin-top:12px; accent-color:var(--mint) }
 .library .card code { overflow-wrap:anywhere }
+
+dialog:has(.memory) { width:660px; max-height:88vh; padding:22px }
+.memory label {display:block;margin:10px 0}
+.memory label :is(textarea,select,input:not([type=checkbox])) {display:block;width:100%;margin-top:5px}
+.memory button {margin:6px 6px 6px 0}
+.memory [role=status] {color:var(--mint);margin-top:8px}
+.memory p {white-space:pre-wrap}
+.memory .card small {display:block}
+aside select {width:100%;text-overflow:ellipsis}
+.private,.mem-button {text-align:left;background:#172b3b}
+.mem-button {color:var(--mint)}
+.memory .tabs [aria-pressed=true]{color:var(--mint);border-color:var(--mint)}
+
+
+.used {flex-basis:100%;margin:6px 0;color:var(--mint)}
+.used summary {cursor:pointer}
+.used p,.task-choice {white-space:pre-wrap;overflow-wrap:anywhere}
+.task-choice {margin:4px 20px;max-height:90px;overflow:auto;color:var(--mint)}
+.voice {display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 22px;font-size:13px;color:var(--mint)}
+.voice button {padding:5px 10px;font-size:13px}
+.voice [data-ptt] {touch-action:none;user-select:none;color:var(--mint)}
+.voice [data-ptt]:active {background:#20605b}
+.voice-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.voice-grid fieldset {border:1px solid var(--line);border-radius:12px;min-width:0;display:grid;align-content:start;gap:10px}
+.voice-grid legend {color:var(--mint)}
+.voice-grid select,.voice-grid input[type=range] {display:block;width:100%;margin-top:4px;accent-color:var(--mint)}
+.voice-panel {width:min(720px,94vw);max-height:90vh;overflow:auto}
+.security {font-size:13px;padding:7px 4px;color:var(--mint)}
+.permissions {overflow-wrap:anywhere}
+.permissions button {margin:4px 8px 4px 0}
+.permissions > div {border-top:1px solid var(--line);padding:12px 0}
+.permissions select {max-width:100%}

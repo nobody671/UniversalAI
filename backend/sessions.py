@@ -32,11 +32,20 @@ class Pool:
         self.policy = policy.effective()
         self.sessions: dict[str, Session] = {}
         self.lock = asyncio.Lock()
+        self.auxiliary: dict[str, Cost] = {}
         self.notice = ""
         self.cooldown = 0.0
 
     def total(self):
-        return sum((s.cost for s in self.sessions.values()), Cost())
+        return sum((s.cost for s in self.sessions.values()), sum(self.auxiliary.values(), Cost()))
+
+    async def reserve_auxiliary(self, key: str, cost: Cost):
+        async with self.lock:
+            stats = await self.monitor.sample(fresh=True)
+            reason = shortage(stats, cost, self.total() + cost, self.policy.cap(stats))
+            if not reason:
+                self.auxiliary[key] = cost
+            return reason
 
     async def claim(self, source, model, cost, req, placement):
         # Serialized check + reservation. No inference runs under the lock.

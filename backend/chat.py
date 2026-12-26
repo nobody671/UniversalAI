@@ -1,6 +1,8 @@
 import asyncio
 import json
 import time
+from pathlib import Path
+from memory import Memory, mount_memory, attach, candidate
 from typing import Annotated
 
 import httpx
@@ -24,6 +26,8 @@ ID = Annotated[str, Field(pattern=r"^[a-f0-9-]{36}$")]
 
 class Chat(Strict):
     chat: ID
+    temporary: bool = False
+    project: str = Field("", pattern=r"^(?:[a-f0-9-]{36})?$")
 
 
 class Rename(Chat):
@@ -45,6 +49,7 @@ class Send(Chat):
     role: Role | None = None
     override: Key | None = None
     parent: ID | None = None
+    task: ID | None = None
 
 
 class Manager:
@@ -52,10 +57,44 @@ class Manager:
         self.classifier = classifier or Rules()
         self.monitor = Monitor()
         self.store = store
+        self.memory = Memory(store) if store.v3 else None
         self.provider = provider
         self.pool = Pool(self.monitor, store.policy())
+        from permission_gate import Gate
+        from tool_registry import Registry
+        self.gate = Gate(Registry(), store.db)
         self.scheduler = Scheduler(self.pool)
         self.jobs = {}
+        self.temporary = {}
+
+    def transcript(self, req, create=False):
+        if req.temporary:
+            if req.project or self.store.history(req.chat):
+                raise HTTPException(409)
+            if create and req.chat not in self.temporary:
+                if len(self.temporary)>=8:
+                    raise HTTPException(409)
+                self.temporary[req.chat] = Store(Path(":memory:"))
+                self.temporary[req.chat].db.execute("PRAGMA temp_store=MEMORY")
+            return self.temporary.get(req.chat)
+        if req.chat in self.temporary:
+            raise HTTPException(409)
+        if self.memory:
+            row = self.store.db.execute("SELECT project FROM conversations WHERE id=?",(req.chat,)).fetchone()
+            if (row and row[0]!=req.project) or not self.store.db.execute(
+                    "SELECT 1 FROM projects WHERE id=?",(req.project,)).fetchone():
+                raise HTTPException(409)
+        elif req.project:
+            raise HTTPException(409)
+        return self.store
+
+    def forget_temporary(self, req):
+        if not req.temporary or any(chat == req.chat for chat,_ in self.jobs.values()):
+            raise HTTPException(409)
+        session = self.temporary.pop(req.chat,None)
+        if session:
+            session.db.close()
+        return {"closed":True}
 
     async def cancel(self, req: Cancel):
         return self.interrupt(req.id)
@@ -63,14 +102,18 @@ class Manager:
     def interrupt(self, uid):
         job = self.jobs.get(uid)
         if job:
+            self.gate.end(uid)
             job[1].set()
         return {"found": bool(job)}
 
     async def generate(self, req: Send):
         if req.id in self.jobs or any(chat == req.chat for chat, _ in self.jobs.values()):
             raise HTTPException(409)
+        self.transcript(req,create=True)
         config = settings(self.store)
         stop = asyncio.Event()
+        from permission_gate import Scope
+        self.gate.begin(Scope(req.project, req.id, req.id, req.temporary))
         self.jobs[req.id] = (req.chat, stop)
 
         async def events():
@@ -100,6 +143,7 @@ class Manager:
                 queue.put_nowait({"status": "error", "error": "Ошибка сохранения или запуска"})
             finally:
                 signal.cancel()
+                self.gate.end(req.id)
                 self.jobs.pop(req.id, None)
                 queue.put_nowait(None)
 
@@ -113,8 +157,20 @@ class Manager:
         session = None
         try:
             async with asyncio.timeout(240):
-                history = self.store.history(req.chat)
+                transcript = self.transcript(req)
+                history = transcript.history(req.chat)
                 route, required = link(history, req.parent, req.id)
+                if req.parent:
+                    task = next(r["metrics"].get("task") for r in history if r["id"]==req.parent)
+                    if task:
+                        if not self.store.db.execute("SELECT 1 FROM used_notes WHERE turn=? AND note=?",
+                                                     (req.parent,task)).fetchone():
+                            raise ProviderError("Задача изменилась. Выберите её заново и отправьте новый запрос.")
+                        if req.task and req.task!=task:
+                            raise ProviderError("Нельзя менять задачу при передаче. Начните отдельный запрос.")
+                        req = req.model_copy(update={"task":task})
+                if req.task and (req.temporary or not self.memory or not self.memory.options().enabled):
+                    raise ProviderError("Для продолжения задачи включите использование памяти.")
                 start_route = time.perf_counter()
                 if req.role:
                     role, why = req.role, "Выбор пользователя"
@@ -142,7 +198,11 @@ class Manager:
                 metrics["reused"] = session.state == "active"
                 metrics["placement"] = placement
 
-                self.store.begin(req, model.get("label"), metrics)
+                try:
+                    notes = attach(self.memory, req, messages, metrics)
+                except ValueError:
+                    raise ProviderError("Проверьте доступность задачи и проект.") from None
+                transcript.begin(req, model.get("label"), metrics, notes)
                 started = True
                 metrics["skipped"] = skipped
                 start = time.perf_counter()
@@ -156,7 +216,7 @@ class Manager:
                         if len(answer) > 65536:
                             raise RuntimeError()
                         if time.perf_counter() - checkpoint > 1:
-                            self.store.finish(req.id, answer, "running", metrics)
+                            transcript.finish(req.id, answer, "running", metrics)
                             checkpoint = time.perf_counter()
                         emit(dict(status="streaming", delta=part["delta"], metrics=metrics.copy()))
                     elif part.get("done") and answer:
@@ -179,7 +239,7 @@ class Manager:
         finally:
             try:
                 if started:
-                    self.store.finish(req.id, answer, status, metrics)
+                    transcript.finish(req.id, answer, status, metrics)
             finally:
                 if session:
                     cleanup = asyncio.create_task(self.pool.finish(session, status == "done"))
@@ -187,15 +247,23 @@ class Manager:
                         await asyncio.shield(cleanup)
                     except asyncio.CancelledError:
                         await cleanup
-        emit(dict(status=status, error=error, metrics=metrics))
+        suggestion = None
+        if status=="done":
+            try:
+                suggestion = candidate(self.memory,req)
+            except Exception:
+                suggestion = "failed"
+        emit(dict(status=status, error=error, metrics=metrics, suggestion=suggestion))
 
 
 def mount(api, manager):
     store = manager.store
+    mount_memory(api, manager)
 
     @api.post("/v1/state")
     async def state():
-        return dict(store.snapshot(), routing=settings(store))
+        projects = [dict(p) for p in store.db.execute("SELECT id,title FROM projects WHERE id!='' ORDER BY title")] if store.v3 else []
+        return dict(store.snapshot(), routing=settings(store),projects=projects,memory=store.v3)
 
     @api.post("/v1/roles")
     async def configure_roles(req: Routing):
@@ -266,24 +334,32 @@ def mount(api, manager):
 
     @api.post("/v1/history")
     async def history(req: Chat):
-        return store.history(req.chat)
+        transcript = manager.transcript(req)
+        return transcript.history(req.chat) if transcript else []
+
+    @api.post("/v1/endTemporary")
+    async def end_temporary(req: Chat):
+        return manager.forget_temporary(req)
 
     @api.post("/v1/save")
     async def save(req: Preferences):
         store.save(req)
 
-    def edit(chat, title=None):
+    def edit(req, title=None):
+        if req.temporary or manager.transcript(req) is not store:
+            raise HTTPException(409)
+        chat = req.chat
         if any(active == chat for active, _ in manager.jobs.values()):
             raise HTTPException(409)
         store.edit(chat, title)
 
     @api.post("/v1/rename")
     async def rename(req: Rename):
-        edit(req.chat, req.title)
+        edit(req, req.title)
 
     @api.post("/v1/delete")
     async def remove(req: Chat):
-        edit(req.chat)
+        edit(req)
 
     api.post("/v1/send")(manager.generate)
     api.post("/v1/cancel")(manager.cancel)

@@ -1,10 +1,25 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 
+// Renderer code cannot arm media permission by dispatching synthetic DOM events.
+window.addEventListener('pointerdown', e=>{
+  if(e.isTrusted && e.button===0 && e.target instanceof Element && e.target.closest('button[data-ptt]:enabled'))
+    ipcRenderer.send('ptt-gesture',true)
+},true)
+window.addEventListener('keydown', e=>{
+  if(e.isTrusted && !e.repeat && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
+     document.querySelector<HTMLButtonElement>('button[data-ptt]:enabled')?.dataset.ptt===e.code &&
+     !document.querySelector('dialog[open]')) ipcRenderer.send('ptt-gesture',true)
+},true)
+for(const name of ['pointerup','pointercancel','keyup','blur'])
+  window.addEventListener(name,()=>ipcRenderer.send('ptt-gesture',false))
+
 contextBridge.exposeInMainWorld('core', {
   check: (): Promise<string> => ipcRenderer.invoke('health')
 })
 
 contextBridge.exposeInMainWorld('chat', {
+  permissions:(action:string,key:string)=>ipcRenderer.invoke('permissions',action,key),
+  voiceSettings:(settings?:object)=>ipcRenderer.invoke('voice-settings',settings),
   pick: (kind: 'files'|'folder', recursive=false) => ipcRenderer.invoke('pick-models', kind, recursive),
   onDrop: (receive:(value:unknown)=>void) => {
     const drop = async (e:DragEvent) => {

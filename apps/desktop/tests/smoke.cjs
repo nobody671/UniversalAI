@@ -16,7 +16,7 @@ async function cycle(mode) {
   const child = spawn(electron, [path.join(__dirname, 'window.cjs'), mode], {
     stdio: ['ignore', 'pipe', 'inherit'], env: {...process.env, TRIAL_PROFILE:profile}
   })
-  const watchdog = setTimeout(() => child.kill(), ['live','direct','dual','fresh','resumeUI','breakUI','recoverUI'].includes(mode) ? 250000 : 30000)
+  const watchdog = setTimeout(() => child.kill(), ['live','direct','dual','fresh','memoryUI','memoryRestart','resumeUI','breakUI','recoverUI'].includes(mode) ? 250000 : 30000)
   const ended = once(child, 'exit')
   let info
   for await (const line of require('node:readline').createInterface({input: child.stdout})) {
@@ -40,7 +40,7 @@ async function cycle(mode) {
         "CPU % " + ((($after | Measure-Object CPU -Sum).Sum - $cpu)*100/$clock.Elapsed.TotalSeconds/[Environment]::ProcessorCount)
         "WS MiB " + (($after | Measure-Object WorkingSet64 -Sum).Sum/1MB)
         "Private MiB " + (($after | Measure-Object PrivateMemorySize64 -Sum).Sum/1MB)
-        nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv
+        # GPU statistics come from the core's bounded resource probe.
       `], {stdio:'inherit'})
     }
   }

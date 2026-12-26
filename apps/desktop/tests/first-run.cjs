@@ -5,7 +5,7 @@ const path = require('node:path')
 
 module.exports = async function test(mode, win, js) {
   async function wait(condition) {
-    for (let n=0;n<450;n++) {
+    for (let n=0;n<(mode==='voiceChat'?150:450);n++) {
       if (await js(condition)) return
       await delay(100)
     }
@@ -61,7 +61,76 @@ module.exports = async function test(mode, win, js) {
     await wait("!document.querySelector('dialog').open")
     return
   }
+  if(mode==='voiceChat'){
+    await change('header select','qwen3:4b-instruct-2507-q4_K_M')
+    await wait("document.querySelector('header select')?.value==='qwen3:4b-instruct-2507-q4_K_M'")
+    await click('.voice button:nth-child(2)')
+    await change('.voice-grid fieldset:last-child select','both')
+    await click('.voice-panel .send')
+    await click('.private')
+    await wait("document.querySelector('.badge')?.textContent.includes('Временный')")
+    await send('Напиши большой рассказ о лесе на 1500 слов. Первое предложение: Лес прекрасен.')
+    await wait("document.querySelector('.voice').innerText.includes('Говорю')")
+    assert.ok(await js("!!document.querySelector('.composer .stop') && document.querySelector('.answer').innerText.length>0"))
+    await click('.voice button:last-child')
+    assert.ok(await js("!!document.querySelector('.composer .stop')"))
+    await click('.composer .stop')
+    await wait("document.querySelector('.meta')?.innerText.includes('Остановлено')")
+    await delay(1200)
+    assert.equal(await js("document.querySelector('.voice [role=status]')===null"),true)
+    return
+  }
   await wait("document.querySelector('header').innerText.includes('По ролям')")
+  if(mode==='memoryUI'){
+    await click('.mem-button')
+    await click('.memory .tabs button:nth-child(2)')
+    await js("document.querySelector('.memory form input').focus()")
+    await win.webContents.insertText('Atlas')
+    await click('.memory .send')
+    await wait("!document.querySelector('dialog').open && document.querySelector('aside select').value!==''")
+    await send('Запомни: Маяк зелёный')
+    await wait("document.querySelector('.memory textarea')?.value==='Маяк зелёный'")
+    await click('.memory .send')
+    await wait("document.querySelector('.memory .card')?.innerText.includes('зелёный')")
+    await click('dialog > button:last-child')
+    await send('Какого цвета маяк?')
+    await wait("!!document.querySelector('.used')")
+    await js("document.querySelector('.used summary').click()")
+    await wait("document.querySelector('.used').innerText.includes('Маяк зелёный')")
+    await click('.private')
+    await wait("document.querySelector('.badge')?.textContent.includes('Временный')")
+    await send('Какого цвета маяк? TEMP_UI_4782')
+    await wait("document.querySelector('.meta')?.innerText.includes('ток/с')")
+    assert.equal(await js("document.querySelectorAll('.used,.remember').length"),0)
+    return
+  }
+  if(mode==='memoryRestart'){
+    await wait("!!document.querySelector('.used')")
+    assert.ok(!await js("document.body.innerText.includes('TEMP_UI_4782')"))
+    assert.ok(await js("document.querySelector('aside select').value!==''"))
+    await click('.mem-button')
+    await wait("document.querySelector('.memory .card')?.innerText.includes('зелёный')")
+    await click('.memory .tabs button:last-child')
+    await wait("document.querySelector('.memory label select')?.value==='confirm'")
+    await change('.memory label select','manual')
+    await wait("document.querySelector('.memory [role=status]').innerText==='Готово'")
+    await click('.memory .tabs button:nth-child(3)')
+    for(const [selector,value] of [['[name=goal]','Atlas'],['[name=constraints]','Offline'],['textarea','Plan']]){
+      await js("document.querySelector('.memory form "+selector+"').focus()")
+      await win.webContents.insertText(value)
+    }
+    await click('.memory form .send')
+    await wait("document.querySelector('.memory .card')?.innerText.includes('Offline')")
+    await click('.memory .tabs button:first-child')
+    await wait("document.querySelector('.memory .card')?.innerText.includes('зелёный')")
+    await click('.memory .tabs button:nth-child(3)')
+    await click('.memory .card button')
+    await wait("!!document.querySelector('.task-choice')")
+    await send('What is the current goal?')
+    await wait("document.querySelectorAll('.used').length===2")
+    assert.ok(await js("document.querySelectorAll('.used')[1].textContent.includes('Offline')"))
+    return
+  }
   if (mode==='recoverUI') {
     await wait("document.body.innerText.includes('Прервано при закрытии')")
     for (const part of ['essay','cities','two plus two']) {

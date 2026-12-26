@@ -100,7 +100,7 @@ export function start(python = join(cwd, '.venv/Scripts/python.exe'), deadline =
   function call(action: string, value: unknown, notify: (data: unknown) => void) {
     return new Promise<unknown>((resolve, reject) => {
       const body = Buffer.from(JSON.stringify(value))
-      if (state !== 'online' || body.length > 65536) return reject(Error('Unavailable'))
+      if (state !== 'online' || body.length > (action==='speech'?1284096:65536)) return reject(Error('Unavailable'))
       const req = request({
         host: '127.0.0.1', port, path: '/v1/' + action, agent: false, method: 'POST',
         headers: { Origin: origin, Authorization: 'Bearer ' + token,
@@ -121,7 +121,7 @@ export function start(python = join(cwd, '.venv/Scripts/python.exe'), deadline =
           reject(Error('Request failed'))
         }
       })
-      req.setTimeout(['send','register','refresh'].includes(action) ? 270000 : 15000, () => req.destroy())
+      req.setTimeout(action==='speech'?50000:['send','register','refresh'].includes(action) ? 270000 : 15000, () => req.destroy())
       req.on('error', () => reject(Error('Disconnected')))
       req.end(body)
     })

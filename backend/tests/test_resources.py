@@ -27,8 +27,25 @@ class HardwareTests(unittest.IsolatedAsyncioTestCase):
 
     def test_multi_and_invalid(self):
         for raw in (b"10,20,1\n30,40,2", b"unknown", b"50,20,1"):
-            with patch("hardware.subprocess.run", return_value=SimpleNamespace(stdout=raw)):
+            with patch("hardware.gpu_snapshot", return_value=raw):
                 self.assertIsNone(resources()["gpu"])
+
+    def test_skip_repeated_gpu_queries(self):
+        stale = SimpleNamespace(info={"name": "nvidia-smi.exe"})
+        with patch("hardware.psutil.process_iter",return_value=[stale,stale]), \
+                patch("hardware.subprocess.Popen") as launch, patch("hardware._retry_after", 0):
+            self.assertIsNone(resources()["gpu"])
+            launch.assert_not_called()
+
+    def test_driver_timeout(self):
+        import subprocess
+        with patch("hardware.psutil.process_iter",return_value=[]), patch("hardware.subprocess.Popen") as launch, \
+                patch("hardware.Job") as job, patch("hardware._retry_after", 0):
+            launch.return_value.wait.side_effect = subprocess.TimeoutExpired("probe", 2)
+            for _ in range(2):
+                self.assertIsNone(resources()["gpu"])
+            launch.assert_called_once()
+            job.return_value.close.assert_called_once()
 
 
 class BudgetTests(unittest.TestCase):

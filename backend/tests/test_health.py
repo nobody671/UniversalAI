@@ -81,5 +81,23 @@ class HealthTests(unittest.TestCase):
                 finally:
                     conn.close()
 
+    def test_audio_boundary(self):
+        for token, body, expected in [
+            ("wrong", b"{}", 401),
+            (self.token, b'{"path":"sample.wav"}', 422),
+            (self.token, b" " * 65537 + b"{}", 422),
+            (self.token, b" " * 1284097, 400),
+        ]:
+            with self.subTest(expected=expected):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                try:
+                    conn.request("POST", "/v1/speech", body, {
+                        "Origin": "app://universalai", "Authorization": "Bearer " + token,
+                        "Content-Type": "application/json",
+                    })
+                    self.assertEqual(conn.getresponse().status, expected)
+                finally:
+                    conn.close()
+
     def test_limit(self):
         self.assertIn(429, [self.call() for _ in range(31)])

@@ -1,7 +1,8 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, protocol, session, shell } from 'electron'
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { origin, start, storageDirectory } from './backend'
+import { mountApprovals } from './approvals'
 
 const page = origin + '/index.html'
 const testProfile = process.env.UNIVERSAL_TEST
@@ -17,8 +18,17 @@ protocol.registerSchemesAsPrivileged([
 
 export const ready = app.whenReady().then(async () => {
   const local = session.fromPartition('local')
-  local.setPermissionCheckHandler(() => false)
-  local.setPermissionRequestHandler((_wc, _permission, respond) => respond(false))
+  let armedUntil = 0
+  local.setPermissionCheckHandler((sender, permission, requesting, details) =>
+    permission==='media' && sender===wc && requesting.replace(/\/$/,'')===origin &&
+    details.mediaType==='audio' && wc.getURL()===page && window.isFocused() && Date.now()<armedUntil)
+  local.setPermissionRequestHandler((sender, permission, respond, details) => {
+    const allow = permission==='media' && sender===wc && sender.getURL()===page &&
+      details.isMainFrame && details.requestingUrl===page && window.isFocused() &&
+      Date.now()<armedUntil && 'mediaTypes' in details && details.mediaTypes?.join(',')==='audio'
+    if(allow) armedUntil=0
+    respond(!!allow)
+  })
   local.webRequest.onBeforeRequest((details, done) => done({ cancel: !details.url.startsWith(origin + '/') }))
   local.protocol.handle('app', async req => {
     const path = new URL(req.url).pathname
@@ -40,6 +50,7 @@ export const ready = app.whenReady().then(async () => {
     }
   })
   const service = start()
+  mountApprovals(window,page,service)
   let closing = false
   app.on('before-quit', event => {
     event.preventDefault()
@@ -49,8 +60,13 @@ export const ready = app.whenReady().then(async () => {
   })
   app.on('window-all-closed', () => app.quit())
   const wc = window.webContents
-  const allowed = new Set(['state','models','details','history','save','rename','delete','send','cancel',
-    'checkFile','transfers','roles','resources','policy','release','library','refresh','forget','stopScan','recommend','assess'])
+  ipcMain.on('ptt-gesture',(event,active)=>{
+    if(event.sender===wc && event.senderFrame===wc.mainFrame && event.senderFrame.url===page)
+      armedUntil=active===true && window.isFocused()?Date.now()+2500:0
+  })
+  window.on('blur',()=>{armedUntil=0})
+  const allowed = new Set(['voices','speech','stopSpeech','state','models','details','history','save','rename','delete','send','cancel',
+    'endTemporary','memory','checkFile','transfers','roles','resources','policy','release','library','refresh','forget','stopScan','recommend','assess'])
   ipcMain.handle('drop-models', (event, paths, ...extra) => {
     if (event.sender!==wc || event.senderFrame!==wc.mainFrame || event.senderFrame.url!==page ||
         extra.length || !Array.isArray(paths) || !paths.length || paths.length>32 ||
@@ -103,6 +119,19 @@ export const ready = app.whenReady().then(async () => {
       else if (await shell.openPath(await storageDirectory(storage.path))) return false
       return true
     } catch { return false }
+  })
+  let saving=Promise.resolve()
+  ipcMain.handle('voice-settings',async(event,settings)=>{
+    if(event.sender!==wc || event.senderFrame!==wc.mainFrame || event.senderFrame.url!==page)
+      throw Error('Forbidden')
+    const file=join(app.getPath('userData'),'voice.json')
+    if(settings===undefined)return readFile(file,'utf8').then(JSON.parse).catch(()=>({}))
+    const keys=['mic','sink','stt','tts','voice','key','language','output','auto','mute','volume','rate']
+    if(!settings || Object.keys(settings).some(k=>!keys.includes(k)) ||
+       JSON.stringify(settings).length>4096)throw Error('Invalid settings')
+    const write=saving.then(()=>writeFile(file,JSON.stringify(settings)))
+    saving=write.catch(()=>{})
+    await write
   })
   ipcMain.handle('chat', (event, action, payload) => {
     if (event.sender !== wc || event.senderFrame !== wc.mainFrame || event.senderFrame.url !== page ||
